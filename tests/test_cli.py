@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import shutil
 import sys
@@ -188,6 +189,24 @@ class TestTopAppsMode(WiFiTrackerBase):
         out = self.capture(self.tracker.top_apps_mode, "uv")
         self.assertIn("not found in collector snapshot", out)
 
+    @mock.patch(
+        "wifi_tracker_modules.cli.perapp.read_snapshot",
+        return_value={
+            "apps": {
+                "apt": {"recv": 20, "sent": 10},
+                "firefox": {"recv": 9000, "sent": 1000},
+                "uv": {"recv": 5000, "sent": 6000},
+                "chrome": {"recv": 400, "sent": 2600},
+            }
+        },
+    )
+    def test_snapshot_sorted_by_bytes(self, mock_snapshot):
+        payload = self.tracker.top_apps_mode()
+        apps = payload["apps"]
+        totals = [a["bytes_recv"] + a["bytes_sent"] for a in apps]
+        self.assertEqual(totals, sorted(totals, reverse=True))
+        self.assertEqual([a["name"] for a in apps], ["uv", "firefox", "chrome", "apt"])
+
     @mock.patch("wifi_tracker_modules.cli.perapp.read_snapshot", return_value=None)
     def test_app_breakdown_requires_collector(self, mock_snapshot):
         out = self.capture(self.tracker.top_apps_mode, "uv")
@@ -217,12 +236,14 @@ class TestPerappMode(WiFiTrackerBase):
             "collector_file": "/run/wifi-tracker/per_app.json",
             "last_snapshot": "2026-01-01 00:00:00",
             "tracked_apps": 3,
+            "history_days": 2,
         },
     )
     def test_status(self, mock_status, mock_root):
         out = self.capture(self.tracker.perapp_mode, "status")
         self.assertIn("Installed:      yes", out)
         self.assertIn("Tracked apps:   3", out)
+        self.assertIn("History days:   2", out)
 
 
 class TestNetworksMode(WiFiTrackerBase):
@@ -309,11 +330,187 @@ class TestMain(unittest.TestCase):
 
     def test_dispatch_top_apps_with_app(self):
         mock_tracker, _ = self.run_main(["top-apps", "uv"])
-        mock_tracker.return_value.top_apps_mode.assert_called_once_with("uv")
+        mock_tracker.return_value.top_apps_mode.assert_called_once_with("uv", 0)
+
+    def test_dispatch_top_apps_with_days(self):
+        mock_tracker, _ = self.run_main(["top-apps", "--days", "7"])
+        mock_tracker.return_value.top_apps_mode.assert_called_once_with("", 7)
 
     def test_dispatch_top_apps_without_app(self):
         mock_tracker, _ = self.run_main(["top-apps"])
-        mock_tracker.return_value.top_apps_mode.assert_called_once_with("")
+        mock_tracker.return_value.top_apps_mode.assert_called_once_with("", 0)
+
+    def test_dispatch_alert_json_after_subcommand(self):
+        mock_tracker, out = self.run_main(["alert", "show", "--json"])
+        mock_tracker.return_value.alert_mode.assert_called_once_with(["show"])
+        self.assertNotIn("usage:", out)
+
+    def test_dispatch_status_json_after_subcommand(self):
+        mock_tracker, _ = self.run_main(["status", "--json"])
+        self.assertIn("status_mode", str(mock_tracker.return_value.method_calls))
+
+
+class TestJsonOutput(WiFiTrackerBase):
+    def json_capture(self, fn, *args, **kwargs):
+        self.tracker._json_output = True
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                payload = fn(*args, **kwargs)
+        finally:
+            self.tracker._json_output = False
+        return payload, buf.getvalue()
+
+    def test_non_json_mode_prints_human_output(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            payload = self.tracker.networks_mode()
+        self.assertEqual(payload["ok"], True)
+        self.assertIn("No saved networks", buf.getvalue())
+
+    def test_alert_show_json(self):
+        payload, out = self.json_capture(self.tracker.alert_mode, ["show"])
+        self.assertEqual(payload["ok"], True)
+        self.assertEqual(payload["action"], "show")
+        data = json.loads(out)
+        self.assertIn("threshold_bytes", data)
+        self.assertIn("window_hours", data)
+
+    def test_alert_set_json(self):
+        payload, out = self.json_capture(self.tracker.alert_mode, ["2GB", "1h"])
+        self.assertEqual(payload["ok"], True)
+        self.assertEqual(json.loads(out)["threshold_bytes"], 2 * 1024**3)
+
+    def test_networks_json_suppresses_human_output(self):
+        payload, out = self.json_capture(self.tracker.networks_mode)
+        self.assertEqual(payload["ok"], True)
+        self.assertEqual(json.loads(out), {"ok": True, "networks": []})
+        self.assertNotIn("No saved networks", out)
+
+    def test_set_limit_invalid_json(self):
+        payload, out = self.json_capture(self.tracker.set_limit, "TestWiFi", "banana", "monthly")
+        self.assertEqual(payload["ok"], False)
+        self.assertIn("error", json.loads(out))
+
+    def test_remove_limit_missing_json(self):
+        payload, out = self.json_capture(self.tracker.remove_limit, "Nonexistent")
+        self.assertEqual(payload["ok"], False)
+        self.assertNotIn("❌", out)
+
+    def test_stop_daemon_json(self):
+        payload, out = self.json_capture(self.tracker.stop_daemon)
+        self.assertEqual(payload["ok"], False)
+        data = json.loads(out)
+        self.assertIn("message", data)
+
+    def test_cleanup_json(self):
+        payload, out = self.json_capture(self.tracker.cleanup_data, 90)
+        self.assertEqual(payload["ok"], True)
+        self.assertEqual(json.loads(out)["days"], 90)
+
+    def test_today_disconnected_json(self):
+        self.tracker.monitor = mock.MagicMock()
+        self.tracker.monitor.get_measurement.return_value = None
+        payload, out = self.json_capture(self.tracker.today_mode, "24h")
+        self.assertEqual(payload["ok"], False)
+        self.assertIn("error", json.loads(out))
+
+
+class TestUsageFromPreservesLimit(WiFiTrackerBase):
+    def test_existing_limit_survives_usage_from(self):
+        self.tracker.data_manager.set_limit("TestWiFi", 5 * 1024**3, "monthly")
+        self.tracker.data_manager.limits_data["TestWiFi"]["notified_80"] = True
+        out = self.capture(self.tracker.set_usage_from, "TestWiFi", "2weeks")
+        self.assertIn("✅", out)
+        limits = self.tracker.data_manager.limits_data["TestWiFi"]
+        self.assertEqual(limits["limit"], 5 * 1024**3)
+        self.assertTrue(limits["notified_80"])
+        self.assertIn("usage_from", limits)
+
+
+class TestCleanupShutdown(WiFiTrackerBase):
+    def test_cleanup_saves_even_when_running_false(self):
+        self.tracker.running = False
+        with (
+            mock.patch.object(self.tracker.data_manager, "save_data") as mock_save,
+            mock.patch.object(self.tracker.process_manager, "remove_pid_file") as mock_pid,
+        ):
+            self.tracker._cleanup()
+        mock_save.assert_called_once()
+        mock_pid.assert_called_once()
+
+    def test_cleanup_marks_stopped(self):
+        self.tracker.running = True
+        with (
+            mock.patch.object(self.tracker.data_manager, "save_data"),
+            mock.patch.object(self.tracker.process_manager, "remove_pid_file"),
+        ):
+            self.tracker._cleanup()
+        self.assertFalse(self.tracker.running)
+
+
+class TestTodayRange(WiFiTrackerBase):
+    def setUp(self):
+        super().setUp()
+        self.tracker.monitor = mock.MagicMock()
+        self.tracker.monitor.get_measurement.return_value = {
+            "ssid": "Home",
+            "rx_bytes": 1000,
+            "tx_bytes": 500,
+            "rx_rate": 10,
+            "tx_rate": 5,
+        }
+        self.tracker.process_manager = mock.MagicMock()
+        self.tracker.process_manager.get_top_network_apps.return_value = []
+
+    def seed_daily(self, rx, tx, offset_days=0):
+        from datetime import timedelta
+
+        date = (__import__("datetime").datetime.now() - timedelta(days=offset_days)).strftime(
+            "%Y-%m-%d"
+        )
+        ssid = self.tracker.data_manager.usage_data.setdefault("Home", {})
+        ssid.setdefault("daily", {})[date] = {"rx": rx, "tx": tx}
+
+    def test_default_24h_reports_today(self):
+        self.seed_daily(100, 200)
+        ssid = self.tracker.data_manager.usage_data.setdefault("Home", {})
+        ssid["total_rx"] = 100
+        ssid["total_tx"] = 200
+        payload = self.tracker.today_mode("24h")
+        self.assertEqual(payload["range"], "Today")
+        self.assertEqual(payload["usage_bytes"], 300)
+        self.assertEqual(payload["total_bytes"], 300)
+
+    def test_7d_sums_daily_records(self):
+        self.seed_daily(100, 200, offset_days=0)
+        self.seed_daily(500, 300, offset_days=3)
+        payload = self.tracker.today_mode("7d")
+        self.assertEqual(payload["range"], "7d")
+        self.assertEqual(payload["usage_bytes"], 1100)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 600 / (7 * 86400))
+        self.assertAlmostEqual(payload["rate_up_bytes_per_sec"], 500 / (7 * 86400))
+
+    def test_12m_excludes_stale_records(self):
+        self.seed_daily(100, 200, offset_days=0)
+        self.seed_daily(9000, 9000, offset_days=380)
+        payload = self.tracker.today_mode("12m")
+        self.assertEqual(payload["usage_bytes"], 300)
+
+    def test_1h_uses_minutely_buckets(self):
+        from datetime import datetime, timedelta
+
+        now = datetime.now()
+        fresh = (now - timedelta(minutes=5)).strftime("%H:%M")
+        stale = (now - timedelta(hours=2)).strftime("%H:%M")
+        today = now.strftime("%Y-%m-%d")
+        ssid = self.tracker.data_manager.usage_data.setdefault("Home", {})
+        daily = ssid.setdefault("daily", {}).setdefault(today, {})
+        daily["minutely"] = {fresh: 60, stale: 1000}
+        payload = self.tracker.today_mode("1h")
+        self.assertEqual(payload["range"], "1h")
+        self.assertEqual(payload["usage_bytes"], 60)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 30 / 3600)
 
 
 if __name__ == "__main__":

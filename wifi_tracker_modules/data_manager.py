@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import shutil
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,9 @@ class DataManager:
         self.usage_data: dict[str, Any] = {}
         self.limits_data: dict[str, Any] = {}
         self._metadata: dict[str, Any] = {}  # Track cleanup and other metadata
+        # Config fields edited by this process; preserved during save_data's
+        # cross-process merge (the in-memory value wins for these).
+        self._dirty_config: set[tuple[str, str]] = set()
         self._alert_settings: dict[str, Any] = {
             "threshold_bytes": 5 * 1024**3,  # 5GB default
             "window_hours": 1,  # 1 hour default
@@ -53,6 +57,90 @@ class DataManager:
         self.load_data()
         self.load_limits()
         self._load_alert_settings()
+
+    # Config-style per-SSID fields the CLI edits while the daemon keeps running.
+    # Merged from the on-disk copy at save time so no process's edits vanish.
+    _CONFIG_KEYS = (
+        "known_gateways",
+        "blocked_gateways",
+        "safe_apps",
+        "safe_apps_onetime",
+        "kill_apps",
+        "kill_apps_onetime",
+    )
+
+    @staticmethod
+    def _lock_file_for(path: Path) -> Path:
+        """Dedicated lock file so readers and writers contend on one stable inode."""
+        return path.with_name(path.name + ".lock")
+
+    @contextlib.contextmanager
+    def _locked(self, path: Path, exclusive: bool = False) -> Iterator[None]:
+        """Hold a flock on a stable lock file for the duration of the block.
+
+        Writers previously flocked a throwaway .tmp inode while readers locked the
+        target inode — the two never contended, so concurrent writers clobbered
+        each other. Locking a dedicated, never-replaced .lock file makes every
+        read and write atomic with respect to every other read/write.
+        """
+        try:
+            lock_path = self._lock_file_for(path)
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            yield  # Lock unavailable (e.g. read-only fs) — degrade gracefully
+            return
+        with open(lock_path, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _read_raw_data(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Read the raw on-disk usage data without validation or migration."""
+        try:
+            with open(self.data_file) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        metadata = data.pop("_metadata", {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return data, metadata
+
+    def _merge_config_from_disk(self) -> None:
+        """Adopt config-style edits made by other processes before writing.
+
+        The daemon keeps long-lived in-memory counters while the CLI is a short
+        lived process that edits gateway/app lists and alert settings. Without a
+        merge, whichever process saves last silently discards the other's edits.
+        Disk wins for every config field except those this process modified (see
+        _dirty_config), which are kept from memory.
+        """
+        raw = self._read_raw_data()
+        if raw is None:
+            self._dirty_config.clear()
+            return
+        fresh_usage, fresh_metadata = raw
+
+        for ssid, disk_ssid in fresh_usage.items():
+            if not isinstance(disk_ssid, dict):
+                continue
+            if ssid not in self.usage_data:
+                self.usage_data[ssid] = self._validate_and_migrate_data({ssid: disk_ssid})[ssid]
+                continue
+            for key in self._CONFIG_KEYS:
+                if (ssid, key) in self._dirty_config:
+                    continue
+                if key in disk_ssid:
+                    self.usage_data[ssid][key] = disk_ssid[key]
+
+        if "alert_settings" in fresh_metadata and ("", "alert_settings") not in self._dirty_config:
+            self._metadata["alert_settings"] = fresh_metadata["alert_settings"]
+        self._dirty_config.clear()
 
     def _check_and_migrate_legacy_data(self) -> None:
         """
@@ -78,19 +166,20 @@ class DataManager:
 
     def load_data(self) -> dict[str, Any]:
         """
-        Load usage data from file with validation and migration.
+        Load usage data from file with file locking.
 
         Returns:
             Dict[str, Any]: The loaded usage data.
         """
+        with self._locked(self.data_file):
+            return self._load_data_unlocked()
+
+    def _load_data_unlocked(self) -> dict[str, Any]:
+        """Read usage data from disk. Caller must hold the data-file lock."""
         try:
             if self.data_file.exists():
                 with open(self.data_file) as f:
-                    fcntl.flock(f, fcntl.LOCK_SH)
-                    try:
-                        data = json.load(f)
-                    finally:
-                        fcntl.flock(f, fcntl.LOCK_UN)
+                    data = json.load(f)
 
                 if "_metadata" in data:
                     self._metadata = data["_metadata"]
@@ -119,12 +208,8 @@ class DataManager:
         """
         try:
             if self.limits_file.exists():
-                with open(self.limits_file) as f:
-                    fcntl.flock(f, fcntl.LOCK_SH)
-                    try:
-                        self.limits_data = json.load(f)
-                    finally:
-                        fcntl.flock(f, fcntl.LOCK_UN)
+                with self._locked(self.limits_file), open(self.limits_file) as f:
+                    self.limits_data = json.load(f)
             else:
                 self.limits_data = {}
 
@@ -141,6 +226,12 @@ class DataManager:
         Returns:
             bool: True if save was successful, False otherwise.
         """
+        with self._locked(self.data_file, exclusive=True):
+            self._merge_config_from_disk()
+            return self._save_data_unlocked()
+
+    def _save_data_unlocked(self) -> bool:
+        """Write usage data to disk. Caller must hold the exclusive data-file lock."""
         try:
             if self.data_file.exists():
                 backup_file = self.data_file.with_suffix(".json.bak")
@@ -152,13 +243,9 @@ class DataManager:
 
             tmp_file = self.data_file.with_suffix(".json.tmp")
             with open(tmp_file, "w") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                try:
-                    json.dump(data_to_save, f, indent=2, default=str)
-                    f.flush()
-                    os.fsync(f.fileno())
-                finally:
-                    fcntl.flock(f, fcntl.LOCK_UN)
+                json.dump(data_to_save, f, indent=2, default=str)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_file, self.data_file)
 
             return True
@@ -175,16 +262,13 @@ class DataManager:
             bool: True if save was successful, False otherwise.
         """
         try:
-            tmp_file = self.limits_file.with_suffix(".json.tmp")
-            with open(tmp_file, "w") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                try:
+            with self._locked(self.limits_file, exclusive=True):
+                tmp_file = self.limits_file.with_suffix(".json.tmp")
+                with open(tmp_file, "w") as f:
                     json.dump(self.limits_data, f, indent=2)
                     f.flush()
                     os.fsync(f.fileno())
-                finally:
-                    fcntl.flock(f, fcntl.LOCK_UN)
-            os.replace(tmp_file, self.limits_file)
+                os.replace(tmp_file, self.limits_file)
             return True
 
         except (PermissionError, OSError) as e:
@@ -216,6 +300,7 @@ class DataManager:
         if window_hours is not None:
             self._alert_settings["window_hours"] = window_hours
         self._metadata["alert_settings"] = self._alert_settings
+        self._dirty_config.add(("", "alert_settings"))
         self.save_data()
 
     def get_alert_settings(self) -> dict[str, Any]:
@@ -258,6 +343,7 @@ class DataManager:
                 "added": datetime.now().isoformat(),
             }
         )
+        self._dirty_config.add((ssid, "known_gateways"))
         self.save_data()
 
     def remove_known_gateway(self, ssid: str, gateway_ip: str) -> bool:
@@ -268,6 +354,7 @@ class DataManager:
         for i, gw in enumerate(gateways):
             if gw.get("ip") == gateway_ip:
                 gateways.pop(i)
+                self._dirty_config.add((ssid, "known_gateways"))
                 self.save_data()
                 return True
         return False
@@ -307,6 +394,7 @@ class DataManager:
                 "added": datetime.now().isoformat(),
             }
         )
+        self._dirty_config.add((ssid, "blocked_gateways"))
         self.save_data()
 
     def remove_blocked_gateway(self, ssid: str, gateway_ip: str) -> bool:
@@ -317,6 +405,7 @@ class DataManager:
         for i, gw in enumerate(gateways):
             if gw.get("ip") == gateway_ip:
                 gateways.pop(i)
+                self._dirty_config.add((ssid, "blocked_gateways"))
                 self.save_data()
                 return True
         return False
@@ -339,6 +428,7 @@ class DataManager:
         one_time = self.usage_data[ssid].get("safe_apps_onetime", [])
         if app_name in one_time:
             one_time.remove(app_name)
+            self._dirty_config.add((ssid, "safe_apps_onetime"))
             self.save_data()
 
     def mark_app_safe(self, ssid: str, app_name: str, always: bool = False) -> None:
@@ -355,10 +445,12 @@ class DataManager:
             safe_apps = self.usage_data[ssid].setdefault("safe_apps", [])
             if app_name not in safe_apps:
                 safe_apps.append(app_name)
+            self._dirty_config.add((ssid, "safe_apps"))
         else:
             safe_onetime = self.usage_data[ssid].setdefault("safe_apps_onetime", [])
             if app_name not in safe_onetime:
                 safe_onetime.append(app_name)
+            self._dirty_config.add((ssid, "safe_apps_onetime"))
         self.save_data()
 
     def is_kill_app(self, ssid: str, app_name: str) -> bool:
@@ -377,6 +469,7 @@ class DataManager:
         one_time = self.usage_data[ssid].get("kill_apps_onetime", [])
         if app_name in one_time:
             one_time.remove(app_name)
+            self._dirty_config.add((ssid, "kill_apps_onetime"))
             self.save_data()
 
     def mark_app_kill(self, ssid: str, app_name: str, always: bool = False) -> None:
@@ -393,10 +486,12 @@ class DataManager:
             kill_apps = self.usage_data[ssid].setdefault("kill_apps", [])
             if app_name not in kill_apps:
                 kill_apps.append(app_name)
+            self._dirty_config.add((ssid, "kill_apps"))
         else:
             kill_onetime = self.usage_data[ssid].setdefault("kill_apps_onetime", [])
             if app_name not in kill_onetime:
                 kill_onetime.append(app_name)
+            self._dirty_config.add((ssid, "kill_apps_onetime"))
         self.save_data()
 
     def kill_app(self, app_name: str) -> int:
@@ -1230,6 +1325,29 @@ class DataManager:
             Optional[Dict[str, Any]]: Limit data or None.
         """
         return self.limits_data.get(ssid)
+
+    def set_usage_from(self, ssid: str, usage_from: str) -> None:
+        """
+        Set the usage-period start date for an SSID without touching any
+        existing data cap. Previously this went through set_limit(ssid, 0, ...),
+        silently wiping the user's cap and re-arming the 80%/100% alerts.
+
+        Args:
+            ssid (str): SSID to set the start date for.
+            usage_from (str): Start date (YYYY-MM-DD).
+        """
+        if ssid in self.limits_data:
+            self.limits_data[ssid]["usage_from"] = usage_from
+        else:
+            self.limits_data[ssid] = {
+                "limit": 0,
+                "interval": "monthly",
+                "created": datetime.now().isoformat(),
+                "notified_80": False,
+                "notified_100": False,
+                "usage_from": usage_from,
+            }
+        self.save_limits()
 
     def remove_limit(self, ssid: str) -> bool:
         """

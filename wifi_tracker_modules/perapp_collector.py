@@ -7,7 +7,9 @@ Samples per-process network usage from the kernel conntrack table
 maps each flow to its owning process via /proc/net/{tcp,tcp6,udp,udp6}
 and /proc/<pid>/fd socket inodes, and writes cumulative per-app byte
 counts to /run/wifi-tracker/per_app.json for the unprivileged
-wifi-tracker daemon to consume.
+wifi-tracker daemon to consume. Per-day per-app totals are additionally
+persisted to /var/lib/wifi-tracker/per_app_history.json so usage can be
+queried historically (e.g. last 7 days) across reboots and sessions.
 
 Self-contained (stdlib only) so it can be installed to a system-wide
 path and run with the system Python under a systemd system service.
@@ -22,10 +24,12 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 CONNTRACK_FILE = "/proc/net/nf_conntrack"
 OUTPUT_PATH = "/run/wifi-tracker/per_app.json"
+HISTORY_PATH = "/var/lib/wifi-tracker/per_app_history.json"
+HISTORY_RETENTION_DAYS = 90
 SAMPLE_LIMIT = 100000
 INTERVAL = 10
 
@@ -255,12 +259,49 @@ class Collector:
         self.interval = interval
         self.prev_flow = {}
         self.app_cum = {}
+        self.history = {}
+        self._load_history()
+        self._day = datetime.now().strftime("%Y-%m-%d")
+        self.day_totals = self.history.get(self._day, {})
+
+    def _load_history(self):
+        """Load persisted per-day per-app totals, ignoring any corrupt data."""
+        try:
+            with open(HISTORY_PATH) as f:
+                data = json.load(f)
+            raw = data.get("days") if isinstance(data, dict) else None
+            self.history = {}
+            if isinstance(raw, dict):
+                for day, apps in raw.items():
+                    if not isinstance(apps, dict):
+                        continue
+                    bucket = {}
+                    for name, counts in apps.items():
+                        if isinstance(counts, dict):
+                            sent = counts.get("sent", 0)
+                            recv = counts.get("recv", 0)
+                            bucket[name] = {
+                                "sent": sent if isinstance(sent, int) else 0,
+                                "recv": recv if isinstance(recv, int) else 0,
+                            }
+                    self.history[day] = bucket
+        except (OSError, ValueError, TypeError):
+            self.history = {}
+
+    def _today(self):
+        return datetime.now().strftime("%Y-%m-%d")
 
     def sample(self):
         flows = read_flows()
         sockets = read_sockets()
         index = build_socket_index(sockets)
         pid_map = build_pid_map()
+
+        today = self._today()
+        if today != self._day:
+            self.history[self._day] = self.day_totals
+            self._day = today
+            self.day_totals = {}
 
         current_keys = set()
         deltas = []
@@ -304,6 +345,9 @@ class Collector:
                 cmd_entry = entry["commands"].setdefault(cmd, {"sent": 0, "recv": 0})
                 cmd_entry["sent"] += sent
                 cmd_entry["recv"] += recv
+                day_entry = self.day_totals.setdefault(name, {"sent": 0, "recv": 0})
+                day_entry["sent"] += sent
+                day_entry["recv"] += recv
 
     def write_output(self):
         data = {
@@ -325,6 +369,25 @@ class Collector:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, OUTPUT_PATH)
+        self.write_history()
+
+    def write_history(self):
+        """Persist per-day per-app totals (survives service restarts and reboots)."""
+        today = self._today()
+        if today != self._day:
+            self.history[self._day] = self.day_totals
+            self._day = today
+            self.day_totals = {}
+        self.history[today] = self.day_totals
+        cutoff = (datetime.now() - timedelta(days=HISTORY_RETENTION_DAYS)).strftime("%Y-%m-%d")
+        keep = {d: v for d, v in self.history.items() if d >= cutoff}
+        os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
+        tmp = HISTORY_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"days": keep}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, HISTORY_PATH)
 
 
 def main():

@@ -63,6 +63,46 @@ class TestNetworkMonitor(unittest.TestCase):
         stats = self.monitor.get_interface_stats()
         self.assertIsNone(stats)
 
+    @patch("builtins.open")
+    def test_get_interface_stats_no_space_after_colon(self, mock_open):
+        """Counter column may abut the interface name with no space."""
+        mock_file = MagicMock()
+        mock_file.__enter__.return_value = [
+            "Inter-|   Receive                                                |  Transmit",
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed",
+            "wlan0:12345      10    0    0    0     0          0         0    54321      20    0    0    0     0       0          0",
+        ]
+        mock_open.return_value = mock_file
+        stats = self.monitor.get_interface_stats()
+        self.assertEqual(stats["rx_bytes"], 12345)
+        self.assertEqual(stats["tx_bytes"], 54321)
+
+    @patch("builtins.open")
+    def test_get_interface_stats_exact_name_match(self, mock_open):
+        """wlan0 must not match a longer interface like wlan01."""
+        mock_file = MagicMock()
+        mock_file.__enter__.return_value = [
+            "Inter-|   Receive                                                |  Transmit",
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed",
+            "wlan01:      999       9    0    0    0     0          0         0      888       8    0    0    0     0       0          0",
+            "  wlan0:    1000      10    0    0    0     0          0         0     2000      20    0    0    0     0       0          0",
+        ]
+        mock_open.return_value = mock_file
+        stats = self.monitor.get_interface_stats()
+        self.assertEqual(stats["rx_bytes"], 1000)
+        self.assertEqual(stats["tx_bytes"], 2000)
+
+    @patch("builtins.open")
+    def test_get_interface_stats_missing_interface(self, mock_open):
+        mock_file = MagicMock()
+        mock_file.__enter__.return_value = [
+            "Inter-|   Receive                                                |  Transmit",
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed",
+            "  eth0:    1000      10    0    0    0     0          0         0     2000      20    0    0    0     0       0          0",
+        ]
+        mock_open.return_value = mock_file
+        self.assertIsNone(self.monitor.get_interface_stats())
+
 
 if __name__ == "__main__":
     unittest.main()

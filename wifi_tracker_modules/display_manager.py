@@ -405,7 +405,7 @@ class DisplayManager:
 
         return layout
 
-    def print_top_network_apps(self, apps: list) -> None:
+    def print_top_network_apps(self, apps: list, show_note: bool = True) -> None:
         """Print top network apps in a formatted table"""
         if not RICH_AVAILABLE:
             if not apps:
@@ -445,9 +445,10 @@ class DisplayManager:
             table.add_row(pid, user, name, recv, sent, remote)
 
         self.console.print(table)
-        self.console.print(
-            "  [dim]Note: Per-app bytes approximated via rchar-read_bytes (excludes disk I/O).[/dim]"
-        )
+        if show_note:
+            self.console.print(
+                "  [dim]Note: Per-app bytes approximated via rchar-read_bytes (excludes disk I/O).[/dim]"
+            )
 
     def print_app_commands(self, app_name: str, commands: dict) -> None:
         """Print the per-command usage breakdown for a single app."""
@@ -490,6 +491,35 @@ class DisplayManager:
 
         self.console.print(table)
         self.console.print("  [dim]Cumulative since the root conntrack collector started.[/dim]")
+
+    def print_app_daily_usage(self, app_name: str, rows: list, days: int) -> None:
+        """Print a per-day usage table for one app from persisted history."""
+        if not RICH_AVAILABLE:
+            print(f"\nDaily usage for {app_name} (last {days} day(s)):")
+            print(f"{'Date':<16} {'Recv':>10}  {'Sent':>10}  {'Total':>10}")
+            print("-" * 48)
+            for day, recv, sent in rows:
+                print(
+                    f"{day:<16} {self.format_bytes(recv):>10}  {self.format_bytes(sent):>10}"
+                    f"  {self.format_bytes(sent + recv):>10}"
+                )
+            return
+
+        table = Table(
+            title=f"Daily Usage — {app_name} (last {days} day(s))", box=ROUNDED, expand=True
+        )
+        table.add_column("Date", style="bold white")
+        table.add_column("Recv", justify="right", style="green")
+        table.add_column("Sent", justify="right", style="yellow")
+        table.add_column("Total", justify="right", style="bold")
+        for day, recv, sent in rows:
+            table.add_row(
+                day,
+                self.format_bytes(recv),
+                self.format_bytes(sent),
+                self.format_bytes(sent + recv),
+            )
+        self.console.print(table)
 
     def print_detailed_stats(
         self,
@@ -691,6 +721,8 @@ class DisplayManager:
         usage_data: dict[str, Any],
         limits_data: dict[str, Any],
         current_ssid: str | None = None,
+        custom_start_date: datetime | None = None,
+        custom_end_date: datetime | None = None,
     ) -> dict[str, Any]:
         """Format detailed stats as JSON-serializable dict."""
         networks = []
@@ -714,6 +746,13 @@ class DisplayManager:
                 "is_current": ssid == current_ssid,
             }
 
+            if custom_start_date or custom_end_date:
+                period = self._calculate_period_usage(
+                    data, "monthly", custom_start_date, custom_end_date
+                )
+                entry["period_bytes"] = period
+                entry["period_human"] = self.format_bytes(period)
+
             if ssid in limits_data:
                 limit_info = limits_data[ssid]
                 limit_bytes = limit_info.get("limit", 0)
@@ -731,8 +770,14 @@ class DisplayManager:
 
             networks.append(entry)
 
-        return {
+        result: dict[str, Any] = {
             "networks": networks,
             "current_ssid": current_ssid,
             "timestamp": datetime.now().isoformat(),
         }
+        if custom_start_date or custom_end_date:
+            result["query"] = {
+                "from": custom_start_date.strftime("%Y-%m-%d") if custom_start_date else None,
+                "to": custom_end_date.strftime("%Y-%m-%d") if custom_end_date else None,
+            }
+        return result

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest import mock
@@ -281,6 +282,175 @@ class TestPerappSnapshot(unittest.TestCase):
     def test_read_snapshot_invalid_json(self):
         self.snap.write_text("not json")
         self.assertIsNone(perapp.read_snapshot())
+
+
+class TestPerappHistory(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.hist = Path(self.test_dir) / "per_app_history.json"
+        self.hist.write_text(
+            json.dumps(
+                {
+                    "days": {
+                        "2026-07-20": {"brave": {"sent": 1, "recv": 2}},
+                        "2026-08-08": {"brave": {"sent": 10, "recv": 20}},
+                        "2026-08-09": {"firefox": {"sent": 5, "recv": 50}},
+                    }
+                }
+            )
+        )
+        os.environ["WIFI_TRACKER_PERAPP_HISTORY"] = str(self.hist)
+
+    def tearDown(self):
+        os.environ.pop("WIFI_TRACKER_PERAPP_HISTORY", None)
+        shutil.rmtree(self.test_dir)
+
+    def _today(self):
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def test_read_history_returns_all_days(self):
+        history = perapp.read_history()
+        self.assertIsNotNone(history)
+        self.assertEqual(len(history), 3)
+
+    def test_read_history_filters_by_days(self):
+        history = perapp.read_history(days=2)
+        cutoff = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        for day in history:
+            self.assertGreaterEqual(day, cutoff)
+
+    def test_read_history_missing(self):
+        self.hist.unlink()
+        self.assertIsNone(perapp.read_history())
+
+    def test_read_history_invalid_json(self):
+        self.hist.write_text("not json")
+        self.assertIsNone(perapp.read_history())
+
+
+class TestCollectorHistoryPersistence(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.hist_path = str(Path(self.test_dir) / "per_app_history.json")
+        self._orig_history_path = pc.HISTORY_PATH
+        pc.HISTORY_PATH = self.hist_path
+
+    def tearDown(self):
+        pc.HISTORY_PATH = self._orig_history_path
+        shutil.rmtree(self.test_dir)
+
+    def _collector(self):
+        collector = pc.Collector(interface="wlan0", interval=1)
+        return collector
+
+    def test_persists_day_bucket(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        collector = self._collector()
+        sockets = {"6": {5678: ("192.168.1.100", 8080, "142.214.1.4", 443)}, "17": {}}
+        original_read_flows = pc.read_flows
+        original_read_sockets = pc.read_sockets
+        original_pid_map = pc.build_pid_map
+        original_process_name = pc.process_name
+        original_process_command = pc.process_command
+        try:
+            pc.read_sockets = lambda: sockets
+            pc.build_pid_map = lambda: {5678: 1234}
+            pc.process_name = lambda pid: "brave"
+            pc.process_command = lambda pid: "brave"
+
+            def fake_baseline():
+                return [pc.parse_conntrack_line(TCP_FLOW)]
+
+            pc.read_flows = fake_baseline
+            collector.sample()
+
+            def fake_delta():
+                line = TCP_FLOW.replace("bytes=1234", "bytes=2234").replace(
+                    "bytes=67890", "bytes=77890"
+                )
+                return [pc.parse_conntrack_line(line)]
+
+            pc.read_flows = fake_delta
+            collector.sample()
+            collector.write_history()
+        finally:
+            pc.read_flows = original_read_flows
+            pc.read_sockets = original_read_sockets
+            pc.build_pid_map = original_pid_map
+            pc.process_name = original_process_name
+            pc.process_command = original_process_command
+
+        with open(self.hist_path) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["days"][today]["brave"], {"sent": 1000, "recv": 10000})
+
+    def test_day_rollover_buckets_data_separately(self):
+        import wifi_tracker_modules.perapp_collector as collector_mod
+
+        class FakeDate:
+            current = "2026-08-09"
+
+            @classmethod
+            def now(cls):
+                return datetime.fromisoformat(cls.current + "T12:00:00")
+
+            @classmethod
+            def strftime(cls, fmt):
+                return cls.now().strftime(fmt)
+
+        collector = self._collector()
+        sockets = {
+            "6": {5678: ("192.168.1.100", 8080, "142.214.1.4", 443)},
+            "17": {},
+        }
+        original_read_flows = pc.read_flows
+        original_read_sockets = pc.read_sockets
+        original_pid_map = pc.build_pid_map
+        original_process_name = pc.process_name
+        original_process_command = pc.process_command
+        original_dt = collector_mod.datetime
+        try:
+            FakeDate.current = "2026-08-04"
+            collector_mod.datetime = FakeDate
+            pc.read_sockets = lambda: sockets
+            pc.build_pid_map = lambda: {5678: 1234}
+            pc.process_name = lambda pid: "brave"
+            pc.process_command = lambda pid: "brave"
+
+            def baseline():
+                return [pc.parse_conntrack_line(TCP_FLOW)]
+
+            pc.read_flows = baseline
+            collector.sample()
+
+            def delta():
+                line = TCP_FLOW.replace("bytes=1234", "bytes=2234").replace(
+                    "bytes=67890", "bytes=77890"
+                )
+                return [pc.parse_conntrack_line(line)]
+
+            pc.read_flows = delta
+            collector.sample()
+            collector.write_history()
+
+            FakeDate.current = "2026-08-05"
+            pc.read_flows = baseline
+            collector.sample()
+            pc.read_flows = delta
+            collector.sample()
+            collector.write_history()
+        finally:
+            collector_mod.datetime = original_dt
+            pc.read_flows = original_read_flows
+            pc.read_sockets = original_read_sockets
+            pc.build_pid_map = original_pid_map
+            pc.process_name = original_process_name
+            pc.process_command = original_process_command
+
+        with open(self.hist_path) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["days"]["2026-08-04"]["brave"], {"sent": 1000, "recv": 10000})
+        self.assertEqual(saved["days"]["2026-08-05"]["brave"], {"sent": 1000, "recv": 10000})
 
 
 class _FakeProcessManager:

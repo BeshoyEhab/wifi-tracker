@@ -51,18 +51,29 @@ class NetworkMonitor:
             return False
 
     def get_interface_stats(self) -> dict[str, int] | None:
-        """Get current interface statistics"""
+        """Get current interface statistics for this interface.
+
+        Parses /proc/net/dev robustly: the name is everything up to the first
+        colon (matched exactly, so ``wlan0`` never matches ``wlan01``), and the
+        remainder is split on whitespace regardless of whether a space follows
+        the colon. Counter ordering follows the kernel layout — rx *bytes* is the
+        first number, tx *bytes* the ninth.
+        """
         try:
             with open("/proc/net/dev") as f:
                 for line in f:
-                    if self.interface in line:
-                        parts = line.split()
-                        return {
-                            "rx_bytes": int(parts[1]),
-                            "tx_bytes": int(parts[9]),
-                            "rx_packets": int(parts[2]),
-                            "tx_packets": int(parts[10]),
-                        }
+                    name, sep, rest = line.partition(":")
+                    if not sep or name.strip() != self.interface:
+                        continue
+                    numbers = rest.split()
+                    if len(numbers) < 10:
+                        continue
+                    return {
+                        "rx_bytes": int(numbers[0]),
+                        "tx_bytes": int(numbers[8]),
+                        "rx_packets": int(numbers[1]),
+                        "tx_packets": int(numbers[9]),
+                    }
         except (FileNotFoundError, ValueError, IndexError):
             pass
         return None

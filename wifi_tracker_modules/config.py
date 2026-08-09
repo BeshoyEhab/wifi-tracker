@@ -15,6 +15,7 @@ class Config:
     CLEANUP_DAYS = 90
     MINUTELY_MAX_ENTRIES = 120
     NEW_APP_THRESHOLD = 5
+    NEW_APP_CHECK_INTERVAL = 30.0
 
     @staticmethod
     def get_data_dir() -> Path:

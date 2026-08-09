@@ -318,5 +318,86 @@ class TestDataManager(unittest.TestCase):
         self.assertEqual((scale_sent, scale_recv), (1.0, 1.0))
 
 
+class TestDataIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.data_file = Path(self.test_dir) / "wifi_usage.json"
+        self.limits_file = Path(self.test_dir) / "wifi_limits.json"
+        with open(self.data_file, "w") as f:
+            json.dump({}, f)
+        with open(self.limits_file, "w") as f:
+            json.dump({}, f)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir)
+
+    def test_set_usage_from_preserves_existing_cap(self):
+        dm = DataManager(str(self.data_file), str(self.limits_file))
+        dm.set_limit("Home", 5 * 1024**3, "monthly")
+        dm.limits_data["Home"]["notified_80"] = True
+        dm.set_usage_from("Home", "2026-01-01")
+        limits = dm.limits_data["Home"]
+        self.assertEqual(limits["limit"], 5 * 1024**3)
+        self.assertEqual(limits["interval"], "monthly")
+        self.assertEqual(limits["usage_from"], "2026-01-01")
+        self.assertTrue(limits["notified_80"])
+
+    def test_set_usage_from_creates_entry_when_none(self):
+        dm = DataManager(str(self.data_file), str(self.limits_file))
+        dm.set_usage_from("Cafe", "2weeks_proxy")
+        dm.set_usage_from("Cafe", "2026-01-01")
+        limits = dm.limits_data["Cafe"]
+        self.assertEqual(limits["limit"], 0)
+        self.assertEqual(limits["usage_from"], "2026-01-01")
+
+    def test_daemon_save_preserves_cli_gateway_edit(self):
+        daemon = DataManager(str(self.data_file), str(self.limits_file))
+        daemon.update_usage("Home", 1000, 1000)
+        daemon.update_usage("Home", 2000, 2000)
+        daemon.save_data()
+
+        cli = DataManager(str(self.data_file), str(self.limits_file))
+        cli.add_known_gateway("Home", "192.168.1.1")
+
+        daemon.save_data()
+
+        check = DataManager(str(self.data_file), str(self.limits_file))
+        self.assertEqual(check.usage_data["Home"]["total_rx"], 1000)
+        self.assertIn("192.168.1.1", [g["ip"] for g in check.get_known_gateways("Home")])
+
+    def test_daemon_save_preserves_cli_gateway_removal(self):
+        dm = DataManager(str(self.data_file), str(self.limits_file))
+        dm.add_known_gateway("Home", "192.168.1.1")
+        dm.add_known_gateway("Home", "192.168.1.2")
+
+        daemon = DataManager(str(self.data_file), str(self.limits_file))
+        cli = DataManager(str(self.data_file), str(self.limits_file))
+        self.assertTrue(cli.remove_known_gateway("Home", "192.168.1.1"))
+
+        daemon.save_data()
+
+        check = DataManager(str(self.data_file), str(self.limits_file))
+        ips = [g["ip"] for g in check.get_known_gateways("Home")]
+        self.assertNotIn("192.168.1.1", ips)
+        self.assertIn("192.168.1.2", ips)
+
+    def test_alert_settings_survive_daemon_save(self):
+        daemon = DataManager(str(self.data_file), str(self.limits_file))
+        cli = DataManager(str(self.data_file), str(self.limits_file))
+        cli.set_alert_settings(threshold_bytes=1024**3)
+
+        daemon.save_data()
+
+        check = DataManager(str(self.data_file), str(self.limits_file))
+        self.assertEqual(check.get_alert_settings()["threshold_bytes"], 1024**3)
+
+    def test_lock_file_created_and_shared(self):
+        dm = DataManager(str(self.data_file), str(self.limits_file))
+        dm.update_usage("Home", 1000, 1000)
+        dm.save_data()
+        self.assertTrue((Path(self.data_file).with_name(self.data_file.name + ".lock")).exists())
+        DataManager(str(self.data_file), str(self.limits_file)).load_data()
+
+
 if __name__ == "__main__":
     unittest.main()

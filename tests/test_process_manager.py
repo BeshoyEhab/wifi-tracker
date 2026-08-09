@@ -79,24 +79,70 @@ class TestPidFile(TestProcessManagerBase):
 
 
 class TestFindInstances(TestProcessManagerBase):
-    def _fake_proc(self, pid, cmdline):
+    def _fake_proc(self, pid, cmdline, name=None):
         proc = mock.MagicMock()
-        proc.info = {"pid": pid, "name": "wifi-tracker", "cmdline": cmdline}
+        if name is None:
+            name = cmdline[0].rsplit("/", 1)[-1] if cmdline else ""
+        proc.info = {"pid": pid, "name": name, "cmdline": cmdline}
         proc.pid = pid
         return proc
 
     @mock.patch("psutil.process_iter")
     def test_finds_matching_instances(self, mock_iter):
         self_proc = self._fake_proc(os.getpid(), [sys.argv[0], "daemon"])
-        other = self._fake_proc(9999, ["wifi-tracker", "daemon"])
+        other = self._fake_proc(9999, ["/home/u/.local/bin/wifi-tracker", "daemon"])
         mock_iter.return_value = [self_proc, other]
         instances = self.pm.find_all_instances()
         # Self is excluded, matching instance kept
         self.assertEqual([p.pid for p in instances], [9999])
 
     @mock.patch("psutil.process_iter")
+    def test_finds_python_dash_m_invocation(self, mock_iter):
+        proc = self._fake_proc(
+            2002, ["/usr/bin/python3", "-m", "wifi_tracker_modules.cli", "daemon"]
+        )
+        mock_iter.return_value = [proc]
+        instances = self.pm.find_all_instances()
+        self.assertEqual([p.pid for p in instances], [2002])
+
+    @mock.patch("psutil.process_iter")
+    def test_finds_direct_cli_py_invocation(self, mock_iter):
+        proc = self._fake_proc(
+            2003, ["python3", "/repo/wifi-tracker/wifi_tracker_modules/cli.py", "daemon"]
+        )
+        mock_iter.return_value = [proc]
+        instances = self.pm.find_all_instances()
+        self.assertEqual([p.pid for p in instances], [2003])
+
+    @mock.patch("psutil.process_iter")
     def test_skips_non_matching_processes(self, mock_iter):
         proc = self._fake_proc(1234, ["firefox", "--headless"])
+        mock_iter.return_value = [proc]
+        self.assertEqual(self.pm.find_all_instances(), [])
+
+    @mock.patch("psutil.process_iter")
+    def test_skips_editor_mentioning_project(self, mock_iter):
+        proc = self._fake_proc(1235, ["vim", "/home/u/wifi-tracker/README.md"])
+        mock_iter.return_value = [proc]
+        self.assertEqual(self.pm.find_all_instances(), [])
+
+    @mock.patch("psutil.process_iter")
+    def test_skips_shell_containing_command(self, mock_iter):
+        proc = self._fake_proc(1236, ["bash", "-c", "wifi-tracker status"])
+        mock_iter.return_value = [proc]
+        self.assertEqual(self.pm.find_all_instances(), [])
+
+    @mock.patch("psutil.process_iter")
+    def test_skips_perapp_collector_service(self, mock_iter):
+        proc = self._fake_proc(
+            2004,
+            [
+                "/usr/bin/python3",
+                "/usr/local/lib/wifi-tracker/perapp_collector.py",
+                "--interface",
+                "wlan0",
+            ],
+        )
         mock_iter.return_value = [proc]
         self.assertEqual(self.pm.find_all_instances(), [])
 

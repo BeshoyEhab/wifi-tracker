@@ -14,12 +14,14 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 COLLECTOR_PATH = "/run/wifi-tracker/per_app.json"
 COLLECTOR_INSTALL_PATH = "/usr/local/lib/wifi-tracker/perapp_collector.py"
 SYSTEMD_SERVICE_PATH = "/etc/systemd/system/wifi-tracker-perapp.service"
 SYSCTL_PATH = "/etc/sysctl.d/99-wifi-tracker-perapp.conf"
+HISTORY_PATH = "/var/lib/wifi-tracker/per_app_history.json"
 
 SERVICE_TEMPLATE = """\
 [Unit]
@@ -63,6 +65,34 @@ def read_snapshot(max_age: float = 15.0):
         if not isinstance(data, dict) or not isinstance(data.get("apps"), dict):
             return None
         return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def history_file() -> str:
+    """Path to the persisted per-app history (overridable via env for testing)."""
+    return os.environ.get("WIFI_TRACKER_PERAPP_HISTORY") or HISTORY_PATH
+
+
+def read_history(days: int | None = None):
+    """
+    Read persisted per-day per-app usage totals.
+
+    Returns a dict like {"YYYY-MM-DD": {app: {"sent", "recv"}}}. When days is
+    given, only the last `days` (including today) are returned. Returns None
+    when the history file is missing or unreadable.
+    """
+    path = history_file()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        day_data = data.get("days") if isinstance(data, dict) else None
+        if not isinstance(day_data, dict):
+            return None
+        if days is not None and days > 0:
+            cutoff = (datetime.now() - timedelta(days=max(0, days - 1))).strftime("%Y-%m-%d")
+            day_data = {d: v for d, v in day_data.items() if d >= cutoff}
+        return day_data
     except (OSError, ValueError, TypeError):
         return None
 
@@ -167,6 +197,9 @@ def remove_system_service() -> tuple[bool, str]:
             Path(COLLECTOR_INSTALL_PATH).parent.rmdir()
         with contextlib.suppress(OSError):
             Path(COLLECTOR_PATH).parent.rmdir()
+        Path(HISTORY_PATH).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            Path(HISTORY_PATH).parent.rmdir()
         subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
         return True, "removed"
     except Exception as e:  # noqa: BLE001
@@ -187,6 +220,8 @@ def collector_status() -> dict:
     else:
         info["last_snapshot"] = None
         info["tracked_apps"] = 0
+    history = read_history()
+    info["history_days"] = len(history) if history else 0
     try:
         result = subprocess.run(
             ["systemctl", "is-active", "wifi-tracker-perapp"],
@@ -220,6 +255,7 @@ def main(argv=None) -> int:
     print(f"Collector file: {status['collector_file'] or 'not installed'}")
     print(f"Last snapshot:  {status['last_snapshot'] or 'never'}")
     print(f"Tracked apps:   {status['tracked_apps']}")
+    print(f"History days:   {status['history_days']}")
     if not status["installed"]:
         print("Run: wifi-tracker perapp install")
     return 0

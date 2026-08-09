@@ -6,6 +6,8 @@ A comprehensive tool for monitoring WiFi usage with daemon support
 
 import argparse
 import contextlib
+import functools
+import io
 import os
 import shutil
 import sys
@@ -45,6 +47,65 @@ except ImportError as e:
         sys.exit(1)
 
 
+if RICH_AVAILABLE:
+    from rich.console import Console
+else:
+    Console = None  # type: ignore[assignment,misc]
+
+
+def json_flag(fn: Callable) -> Callable:
+    """
+    Decorator granting a command method JSON output support.
+
+    The wrapped method should *return* a JSON-serializable payload (dict/list)
+    in addition to printing its normal human-readable output. When the tracker
+    was started with --json, the human output is suppressed and the payload is
+    printed as JSON instead. In normal mode the return value is ignored.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self, *args: object, **kwargs: object) -> object:
+        if not getattr(self, "_json_output", False):
+            return fn(self, *args, **kwargs)
+        dm = getattr(self, "display_manager", None)
+        old_console = getattr(dm, "console", None) if dm is not None else None
+        sink = io.StringIO()
+        if dm is not None:
+            dm.console = Console(file=sink) if RICH_AVAILABLE else None
+        try:
+            with contextlib.redirect_stdout(sink):
+                payload = fn(self, *args, **kwargs)
+        finally:
+            if dm is not None:
+                dm.console = old_console
+        if payload is None:
+            payload = {"ok": True}
+        DisplayManager.output_json(payload)
+        return payload
+
+    return wrapper
+
+
+def _inject_json_flag(parser: argparse.ArgumentParser) -> None:
+    """
+    Add --json/-j to every (nested) subcommand so the flag works both before
+    and after the subcommand name (e.g. `wifi-tracker status --json`).
+    """
+    seen: set[int] = set()
+
+    def walk(p: argparse.ArgumentParser) -> None:
+        for action in p._actions:  # noqa: SLF001 - argparse internals, no public API
+            if isinstance(action, argparse._SubParsersAction):
+                for sub in action.choices.values():
+                    if id(sub) in seen:
+                        continue
+                    seen.add(id(sub))
+                    sub.add_argument("--json", "-j", action="store_true", help=argparse.SUPPRESS)
+                    walk(sub)
+
+    walk(parser)
+
+
 class WiFiTracker:
     """Main WiFi Tracker application class"""
 
@@ -64,6 +125,7 @@ class WiFiTracker:
         self._gateway_prompted: set[tuple[str, str]] = set()
         self._last_app_check_rx: int | None = None
         self._last_app_check_tx: int | None = None
+        self._json_output = False
 
         # Initialize modules
         self.monitor = NetworkMonitor(interface, interval)
@@ -167,6 +229,7 @@ class WiFiTracker:
         save_interval = Config.SAVE_INTERVAL
         last_save_time = time.time()
         last_app_check_time = 0.0
+        last_new_app_check_time = 0.0
         notified_high_usage: set[str] = set()
         known_apps: set[str] = set()
         last_daily_summary_hour = -1
@@ -192,7 +255,10 @@ class WiFiTracker:
                         measurement["rx_bytes"],
                         measurement["tx_bytes"],
                     )
-                    self.app_manager.check_new_apps(current_ssid, known_apps)
+                    now = time.time()
+                    if now - last_new_app_check_time >= Config.NEW_APP_CHECK_INTERVAL:
+                        self.app_manager.check_new_apps(current_ssid, known_apps)
+                        last_new_app_check_time = now
 
                     now_hour = datetime.now().hour
                     if now_hour == 0 and last_daily_summary_hour != 0:
@@ -406,6 +472,7 @@ class WiFiTracker:
         except KeyboardInterrupt:
             print("\n👋 Exiting watch mode...")
             self.running = False
+            self._cleanup()
         finally:
             if not RICH_AVAILABLE:
                 with contextlib.suppress(Exception):
@@ -414,11 +481,12 @@ class WiFiTracker:
     # Reuse existing methods for stats, cleaning, etc.
     # Note: status_mode and status_all_mode use display_manager.print_detailed_stats which we updated
 
+    @json_flag
     def status_mode(
         self,
         custom_start_date: datetime | None = None,
         custom_end_date: datetime | None = None,
-    ) -> None:
+    ) -> dict:
         """Show current status and statistics"""
         # Logic remains mostly same, just delegating to improved display manager
         try:
@@ -445,6 +513,14 @@ class WiFiTracker:
                 usage_from_str = self.data_manager.limits_data[current_ssid].get("usage_from")
                 if usage_from_str:
                     custom_start_date = datetime.strptime(usage_from_str, "%Y-%m-%d")
+
+            payload = self.display_manager.format_stats_json(
+                self.data_manager.usage_data,
+                self.data_manager.limits_data,
+                current_ssid,
+                custom_start_date=custom_start_date,
+                custom_end_date=custom_end_date,
+            )
 
             self.display_manager.print_detailed_stats(
                 self.data_manager.usage_data,
@@ -477,31 +553,61 @@ class WiFiTracker:
                     print(
                         "\n⚠ Daemon not running — live rates unavailable. Start with: wifi-tracker daemon"
                     )
-
+            return payload
         except Exception as e:
             print(f"❌ Error displaying status: {e}")
+            return {"ok": False, "error": str(e)}
 
-    def status_all_mode(self) -> None:
+    @json_flag
+    def status_all_mode(
+        self,
+        custom_start_date: datetime | None = None,
+        custom_end_date: datetime | None = None,
+    ) -> dict:
         """Show detailed statistics for all SSIDs"""
+        payload = self.display_manager.format_stats_json(
+            self.data_manager.usage_data,
+            self.data_manager.limits_data,
+            custom_start_date=custom_start_date,
+            custom_end_date=custom_end_date,
+        )
         self.display_manager.print_detailed_stats(
             self.data_manager.usage_data,
             self.data_manager.limits_data,
+            custom_start_date=custom_start_date,
+            custom_end_date=custom_end_date,
         )
+        return payload
 
-    def top_apps_mode(self, app_name: str = "") -> None:
+    @json_flag
+    def top_apps_mode(self, app_name: str = "", days: int = 0) -> dict:
         """Show top applications, or the command breakdown for one app."""
         try:
+            if days > 0:
+                return self._top_apps_history(app_name, days)
             ssid = self.monitor.get_current_ssid()
             snapshot = perapp.read_snapshot()
             if snapshot and app_name:
-                self._show_app_commands(snapshot, app_name)
-                return
+                payload = {
+                    "mode": "snapshot",
+                    "app": app_name,
+                    "commands": (snapshot.get("apps", {}).get(app_name, {}) or {}).get(
+                        "commands", {}
+                    ),
+                }
+                match = self._show_app_commands(snapshot, app_name)
+                if match is not None:
+                    payload["app"] = match
+                    payload["commands"] = (snapshot.get("apps", {}).get(match, {}) or {}).get(
+                        "commands", {}
+                    )
+                return payload
             if app_name and not snapshot:
                 print(
                     "No collector snapshot available — command breakdown requires the "
                     "root collector: wifi-tracker perapp install"
                 )
-                return
+                return {"ok": False, "error": "collector snapshot unavailable"}
             if snapshot:
                 apps = [
                     {
@@ -513,15 +619,16 @@ class WiFiTracker:
                         "remote_addrs": [],
                     }
                     for name, counts in snapshot.get("apps", {}).items()
-                ][:10]
-                if not apps:
-                    apps = []
-                self.display_manager.print_top_network_apps(apps)
+                ]
+                apps.sort(key=lambda a: a["bytes_recv"] + a["bytes_sent"], reverse=True)
+                apps = apps[:10]
+                self.display_manager.print_top_network_apps(apps, show_note=False)
                 if self.display_manager.console:
                     self.display_manager.console.print(
                         "  [dim]Data from root conntrack collector (accurate). "
                         "Use: wifi-tracker top-apps <app> for command breakdown.[/dim]"
                     )
+                payload = {"mode": "snapshot", "source": "conntrack", "apps": apps}
             else:
                 top_apps = self.process_manager.get_top_network_apps(limit=10, ssid=ssid)
                 self.display_manager.print_top_network_apps(top_apps)
@@ -530,6 +637,7 @@ class WiFiTracker:
                         "  [dim]Estimates from rchar-read_bytes. Install the root collector "
                         "for accuracy: wifi-tracker perapp install[/dim]"
                     )
+                payload = {"mode": "snapshot", "source": "estimate", "apps": top_apps}
             if not self.process_manager.is_daemon_running():
                 if self.display_manager.console:
                     self.display_manager.console.print(
@@ -539,10 +647,77 @@ class WiFiTracker:
                     print(
                         "  ⚠ Daemon not running — showing snapshot only. Start with: wifi-tracker daemon"
                     )
+            return payload
         except Exception as e:
             print(f"❌ Error getting top apps: {e}")
+            return {"ok": False, "error": str(e)}
 
-    def _show_app_commands(self, snapshot: dict, app_name: str) -> None:
+    def _top_apps_history(self, app_name: str, days: int) -> dict:
+        """Show top apps over the last N days, or one app's daily breakdown."""
+        history = perapp.read_history(days=days)
+        if history is None:
+            print(
+                "No per-app history available yet. Install the root collector so it "
+                "can record daily usage: wifi-tracker perapp install"
+            )
+            return {"ok": False, "error": "no per-app history available"}
+
+        if app_name:
+            match = next(
+                (n for apps in history.values() for n in apps if n.lower() == app_name.lower()),
+                None,
+            )
+            if match is None:
+                print(f"App '{app_name}' not found in per-app history.")
+                return {"ok": False, "error": f"app '{app_name}' not found in history"}
+            rows = []
+            for day in sorted(history):
+                counts = history[day].get(match)
+                if counts:
+                    rows.append((day, counts.get("recv", 0), counts.get("sent", 0)))
+            self.display_manager.print_app_daily_usage(match, rows, days)
+            daily = [
+                {
+                    "date": day,
+                    "recv_bytes": recv,
+                    "sent_bytes": sent,
+                    "total_bytes": recv + sent,
+                }
+                for day, recv, sent in rows
+            ]
+            return {"mode": "history", "days": days, "app": match, "daily": daily}
+
+        totals: dict[str, list[int]] = {}
+        for day_apps in history.values():
+            for name, counts in day_apps.items():
+                total = totals.setdefault(name, [0, 0])
+                total[0] += counts.get("sent", 0)
+                total[1] += counts.get("recv", 0)
+
+        apps = [
+            {
+                "pid": "n/a",
+                "user": "root collector",
+                "name": name,
+                "bytes_recv": total[1],
+                "bytes_sent": total[0],
+                "bytes_total": total[0] + total[1],
+                "remote_addrs": [],
+            }
+            for name, total in sorted(totals.items(), key=lambda i: -(i[1][0] + i[1][1]))
+        ][:10]
+        if not apps:
+            print(f"No per-app usage recorded in the last {days} day(s).")
+            return {"ok": False, "error": f"nothing recorded in the last {days} day(s)"}
+        self.display_manager.print_top_network_apps(apps, show_note=False)
+        if self.display_manager.console:
+            self.display_manager.console.print(
+                f"  [dim]Last {days} day(s) from the persistent collector history. "
+                f"Use: wifi-tracker top-apps <app> --days {days} for a daily breakdown.[/dim]"
+            )
+        return {"mode": "history", "days": days, "apps": apps}
+
+    def _show_app_commands(self, snapshot: dict, app_name: str) -> str | None:
         """Print the command breakdown for one app from a collector snapshot."""
         apps = snapshot.get("apps", {})
         match = next((n for n in apps if n == app_name), None)
@@ -553,35 +728,37 @@ class WiFiTracker:
             )
         if match is None:
             print(f"App '{app_name}' not found in collector snapshot.")
-            return
+            return None
         commands = apps[match].get("commands") or {}
         if not commands:
             print(
                 f"No command breakdown for '{match}' yet — restart the collector to start "
                 "recording per-command usage."
             )
-            return
+            return match
         self.display_manager.print_app_commands(match, commands)
+        return match
 
-    def perapp_mode(self, action: str) -> None:
+    @json_flag
+    def perapp_mode(self, action: str) -> dict:
         """Handle the perapp subcommand (accurate per-app collector)."""
         if action in ("install", "remove") and not perapp.is_root():
             iface = getattr(self, "_perapp_interface", "")
             if not iface:
                 iface = self.monitor.interface or ""
             perapp.reexec_as_root(action, iface or None)
-            return
+            return {"ok": True}
         if action == "install":
             iface = getattr(self, "_perapp_interface", "")
             if not iface:
                 iface = self.monitor.interface or ""
             ok, msg = perapp.install_system_service(interface=iface)
             print(f"{'✅' if ok else '❌'} {msg}")
-            return
+            return {"ok": ok, "action": "install", "message": msg}
         if action == "remove":
             ok, msg = perapp.remove_system_service()
             print(f"{'✅' if ok else '❌'} {msg}")
-            return
+            return {"ok": ok, "action": "remove", "message": msg}
 
         status = perapp.collector_status()
         print(f"Installed:      {'yes' if status['installed'] else 'no'}")
@@ -589,43 +766,58 @@ class WiFiTracker:
         print(f"Collector file: {status['collector_file'] or 'not installed'}")
         print(f"Last snapshot:  {status['last_snapshot'] or 'never'}")
         print(f"Tracked apps:   {status['tracked_apps']}")
+        print(f"History days:   {status['history_days']}")
         if not status["installed"]:
             print("Run: wifi-tracker perapp install")
+        return status
 
-    def stop_daemon(self):
+    @json_flag
+    def stop_daemon(self) -> dict:
         """Stop daemon mode"""
         if not self.process_manager.is_daemon_running():
             print("❌ No daemon is currently running")
-            return
+            return {"ok": False, "killed": 0, "message": "no daemon running"}
 
         killed_count = self.process_manager.kill_all_instances()
         if killed_count > 0:
             print(f"✅ Stopped daemon (killed {killed_count} instance(s))")
             notifier.send_notification("WiFi Tracker", "Daemon stopped", Urgency.LOW)
-        else:
-            print("❌ Failed to stop daemon")
+            return {"ok": True, "killed": killed_count, "message": "daemon stopped"}
+        print("❌ Failed to stop daemon")
+        return {"ok": False, "killed": 0, "message": "failed to stop daemon"}
 
-    def set_limit(self, ssid: str, limit: str, interval: str = "monthly"):
+    @json_flag
+    def set_limit(self, ssid: str, limit: str, interval: str = "monthly") -> dict:
         """Set data limit for SSID"""
         limit_bytes = AlertManager.parse_size(limit)
         if limit_bytes is None:
             print(f"Invalid limit format: {limit}")
             print("Use format like: 1GB, 500MB, 1024KB, or raw bytes")
-            return
+            return {"ok": False, "error": f"invalid limit format: {limit}"}
 
         self.data_manager.set_limit(ssid, limit_bytes, interval)
         print(
             f"Set {interval} limit for '{ssid}': {self.display_manager.format_bytes(limit_bytes)}"
         )
+        return {
+            "ok": True,
+            "ssid": ssid,
+            "limit_bytes": limit_bytes,
+            "limit_human": self.display_manager.format_bytes(limit_bytes),
+            "interval": interval,
+        }
 
-    def remove_limit(self, ssid: str):
+    @json_flag
+    def remove_limit(self, ssid: str) -> dict:
         """Remove data limit for SSID"""
         if self.data_manager.remove_limit(ssid):
             print(f"✅ Removed limit for '{ssid}'")
-        else:
-            print(f"❌ No limit found for '{ssid}'")
+            return {"ok": True, "ssid": ssid, "message": "removed"}
+        print(f"❌ No limit found for '{ssid}'")
+        return {"ok": False, "ssid": ssid, "message": "no limit found"}
 
-    def set_usage_from(self, ssid: str, date: str):
+    @json_flag
+    def set_usage_from(self, ssid: str, date: str) -> dict:
         """Set custom start date for usage calculation for SSID"""
         import re
 
@@ -650,12 +842,14 @@ class WiFiTracker:
                 print(
                     f"❌ Invalid date format: {date}. Use YYYY-MM-DD or relative like 2weeks, 1month, 14days"
                 )
-                return
+                return {"ok": False, "error": f"invalid date format: {date}"}
 
-        self.data_manager.set_limit(ssid, 0, "monthly", date_str)
+        self.data_manager.set_usage_from(ssid, date_str)
         print(f"✅ Set usage start date for '{ssid}' to {date_str} (relative: {date})")
+        return {"ok": True, "ssid": ssid, "usage_from": date_str}
 
-    def cleanup_data(self, days: int = 30):
+    @json_flag
+    def cleanup_data(self, days: int = 30) -> dict:
         """Clean up old data"""
         removed_count = self.data_manager.cleanup_old_data(days)
         if removed_count > 0:
@@ -663,24 +857,43 @@ class WiFiTracker:
             print(f"✅ Cleaned up {removed_count} old daily records (older than {days} days)")
         else:
             print(f"ℹ️ No old data to clean up (older than {days} days)")
+        return {"ok": True, "removed_records": removed_count, "days": days}
 
-    def install_service(self):
+    @json_flag
+    def install_service(self) -> dict:
         """Install systemd service"""
         exe_path = str(Path(sys.argv[0]).resolve())
         # If running via pipx or normal python script, execution path might vary
         # Using sys.argv[0] is generally safe for finding the startup command
         self.process_manager.install_systemd_service(exe_path)
+        return {"ok": True, "message": "systemd service installed"}
 
-    def remove_service(self):
+    @json_flag
+    def remove_service(self) -> dict:
         """Remove systemd service"""
         self.process_manager.remove_systemd_service()
+        return {"ok": True, "message": "systemd service removed"}
 
-    def networks_mode(self):
+    @json_flag
+    def networks_mode(self) -> dict:
         """Show saved networks with gateway IPs"""
         networks = self.data_manager.get_networks()
         if not networks:
             print("No saved networks.")
-            return
+            return {"ok": True, "networks": []}
+
+        payload = []
+        for net in sorted(networks, key=lambda x: x.get("last_seen") or "", reverse=True):
+            payload.append(
+                {
+                    "ssid": net["ssid"],
+                    "gateway_ip": net.get("gateway_ip"),
+                    "total_rx": net.get("total_rx", 0),
+                    "total_tx": net.get("total_tx", 0),
+                    "total_bytes": net.get("total_rx", 0) + net.get("total_tx", 0),
+                    "last_seen": net.get("last_seen"),
+                }
+            )
 
         if RICH_AVAILABLE:
             from rich.box import ROUNDED
@@ -692,8 +905,8 @@ class WiFiTracker:
             table.add_column("Total Usage", justify="right")
             table.add_column("Last Seen", style="dim")
 
-            for net in sorted(networks, key=lambda x: x.get("last_seen") or "", reverse=True):
-                total = net["total_rx"] + net["total_tx"]
+            for net in payload:
+                total = net["total_bytes"]
                 gw = net.get("gateway_ip") or "N/A"
                 last = net.get("last_seen", "Unknown")
                 if isinstance(last, str) and len(last) > 16:
@@ -702,12 +915,15 @@ class WiFiTracker:
 
             self.display_manager.console.print(table)
         else:
-            for net in networks:
-                total = net["total_rx"] + net["total_tx"]
+            for net in payload:
+                total = net["total_bytes"]
                 gw = net.get("gateway_ip") or "N/A"
                 print(f"{net['ssid']}\t{gw}\t{total} bytes")
 
-    def alert_mode(self, args: list) -> None:
+        return {"ok": True, "networks": payload}
+
+    @json_flag
+    def alert_mode(self, args: list) -> dict:
         """Configure or show high-usage alert settings."""
         if len(args) == 1 and args[0] == "show":
             settings = self.data_manager.get_alert_settings()
@@ -715,7 +931,14 @@ class WiFiTracker:
             window = settings["window_hours"]
             print(f"Alert threshold: {self.display_manager.format_bytes(threshold)}")
             print(f"Time window: {AlertManager.format_window(window)}")
-            return
+            return {
+                "ok": True,
+                "action": "show",
+                "threshold_bytes": threshold,
+                "threshold_human": self.display_manager.format_bytes(threshold),
+                "window_hours": window,
+                "window_human": AlertManager.format_window(window),
+            }
 
         if len(args) != 2:
             print("Usage: wifi-tracker alert <threshold> <window>")
@@ -724,17 +947,20 @@ class WiFiTracker:
             print("    wifi-tracker alert 500M 30m")
             print("    wifi-tracker alert 2G 2d")
             print("    wifi-tracker alert show")
-            return
+            return {
+                "ok": False,
+                "error": "usage: wifi-tracker alert <threshold> <window>",
+            }
 
         threshold_bytes = AlertManager.parse_size(args[0])
         if threshold_bytes is None:
             print(f"Invalid threshold: {args[0]}")
-            return
+            return {"ok": False, "error": f"invalid threshold: {args[0]}"}
 
         window_hours = AlertManager.parse_window(args[1])
         if window_hours is None or window_hours < 1 / 60:
             print(f"Invalid time window: {args[1]}")
-            return
+            return {"ok": False, "error": f"invalid time window: {args[1]}"}
 
         self.data_manager.set_alert_settings(
             threshold_bytes=threshold_bytes,
@@ -743,6 +969,272 @@ class WiFiTracker:
         print(
             f"Alert set: {self.display_manager.format_bytes(threshold_bytes)} in {AlertManager.format_window(window_hours)}"
         )
+        return {
+            "ok": True,
+            "action": "set",
+            "threshold_bytes": threshold_bytes,
+            "window_hours": window_hours,
+        }
+
+    @json_flag
+    def today_mode(self, range_str: str = "24h") -> dict:
+        """Quick one-line status: window usage, mean rate, limit %, top app."""
+        range_str = range_str or "24h"
+        measurement = self.monitor.get_measurement()
+        current_ssid = measurement.get("ssid") if measurement else None
+        if not current_ssid:
+            print("Not connected to any network.")
+            return {"ok": False, "error": "not connected"}
+
+        ssid_data = self.data_manager.usage_data.get(current_ssid, {})
+        now = datetime.now()
+        window_rx, window_tx, label, elapsed = self._window_usage(ssid_data, range_str, now)
+        window_usage = window_rx + window_tx
+        total = ssid_data.get("total_rx", 0) + ssid_data.get("total_tx", 0)
+        rate_down = window_rx / elapsed if elapsed > 0 else 0.0
+        rate_up = window_tx / elapsed if elapsed > 0 else 0.0
+        limit_info = self.data_manager.limits_data.get(current_ssid, {})
+        limit = limit_info.get("limit", 0)
+        top_app = ""
+        try:
+            apps = self.process_manager.get_top_network_apps(limit=1)
+            if apps:
+                top_app = apps[0].get("name", "")
+        except Exception:
+            pass
+
+        payload = self.display_manager.format_status_json(
+            current_ssid,
+            window_usage,
+            total,
+            rate_up,
+            rate_down,
+            limit,
+            top_app,
+            range_label=label,
+        )
+        self.display_manager.print_quick_status(
+            current_ssid, window_usage, total, rate_up, rate_down, limit, top_app, label
+        )
+        return payload
+
+    def _window_usage(
+        self, ssid_data: dict, range_str: str, now: datetime
+    ) -> tuple[int, int, str, float]:
+        """Compute (rx, tx) bytes for a window plus a range label and the elapsed
+        seconds used to derive mean rates.
+
+        Supports the same ranges as --range: 1h (today's minute buckets), 24h
+        (today, the default), and 7d/30d/12m (daily records). Previously the
+        range argument was accepted but ignored and today's usage was always
+        reported.
+        """
+        daily = ssid_data.get("daily", {})
+        if range_str == "1h":
+            minutely = daily.get(now.strftime("%Y-%m-%d"), {}).get("minutely", {})
+            start_time = (now - timedelta(hours=1)).strftime("%H:%M")
+            combined = sum(v for k, v in minutely.items() if k >= start_time)
+            half = combined // 2
+            return half, combined - half, "1h", 3600.0
+
+        if range_str == "24h" or range_str in ("", "today"):
+            today_data = daily.get(now.strftime("%Y-%m-%d"), {})
+            midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            elapsed = max(1.0, (now - midnight).total_seconds())
+            return today_data.get("rx", 0), today_data.get("tx", 0), "Today", elapsed
+
+        days = {"7d": 7, "30d": 30, "12m": 365}.get(range_str, 1)
+        start = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+        rx = tx = 0
+        for date, day_data in daily.items():
+            if isinstance(day_data, dict) and date >= start:
+                rx += day_data.get("rx", 0)
+                tx += day_data.get("tx", 0)
+        return rx, tx, range_str, float(days * 86400)
+
+    @json_flag
+    def graph_mode(self, ssid: str | None = None, range_str: str = "24h") -> dict:
+        """Show an ASCII usage graph, or JSON data points with --json."""
+        target_ssid = ssid
+        if not target_ssid:
+            measurement = self.monitor.get_measurement()
+            target_ssid = measurement.get("ssid") if measurement else None
+        if not target_ssid:
+            print("Not connected to any network. Usage: wifi-tracker graph SSID")
+            return {"ok": False, "error": "not connected"}
+
+        self.data_manager.load_data()
+        hourly = self.data_manager.get_usage_for_graph(target_ssid, range_str)
+        payload = {
+            "ok": True,
+            "ssid": target_ssid,
+            "range": range_str,
+            "data": [{"label": label, "bytes": bytes_used} for label, bytes_used in hourly],
+        }
+        self.display_manager.print_ascii_graph(hourly, target_ssid, range_label=range_str)
+        if not self.process_manager.is_daemon_running():
+            if self.display_manager.console:
+                self.display_manager.console.print(
+                    "  [yellow]⚠ Daemon not running — data may be incomplete, start with: wifi-tracker daemon[/]"
+                )
+            else:
+                print(
+                    "  ⚠ Daemon not running — data may be incomplete, start with: wifi-tracker daemon"
+                )
+        return payload
+
+    @json_flag
+    def mark_safe(self, ssid: str, app_name: str, always: bool = False) -> dict:
+        """Mark an app as safe (won't alert/kill)."""
+        self.data_manager.mark_app_safe(ssid, app_name, always)
+        mode = "always" if always else "once"
+        print(f"✓ Marked '{app_name}' as safe ({mode}) on {ssid}")
+        return {"ok": True, "ssid": ssid, "app": app_name, "mode": mode}
+
+    @json_flag
+    def kill_app(self, ssid: str, app_name: str, always: bool = False) -> dict:
+        """Kill an app now and optionally auto-kill on future limit breaches."""
+        killed = self.data_manager.kill_app(app_name)
+        if killed:
+            print(f"✓ Killed {killed} process(es) named '{app_name}'")
+        else:
+            print(f"No running processes found for '{app_name}'")
+        self.data_manager.mark_app_kill(ssid, app_name, always=always)
+        label = "always" if always else "once"
+        print(f"✓ Will auto-kill '{app_name}' ({label}) when exceeding limit on {ssid}")
+        return {"ok": True, "ssid": ssid, "app": app_name, "killed": killed, "auto_kill": always}
+
+    @json_flag
+    def safe_apps_mode(self, ssid_filter: str = "") -> dict:
+        """List apps marked safe (once or always)."""
+        networks: list[dict] = []
+        for ssid, data in self.data_manager.usage_data.items():
+            if ssid_filter and ssid != ssid_filter:
+                continue
+            all_safe = list(data.get("safe_apps", []))
+            onetime = data.get("safe_apps_onetime", [])
+            if all_safe or onetime:
+                print(f"\n{ssid}:")
+                for app in all_safe:
+                    print(f"  {app} (always)")
+                for app in onetime:
+                    print(f"  {app} (once)")
+                networks.append(
+                    {
+                        "ssid": ssid,
+                        "apps": [{"name": a, "mode": "always"} for a in all_safe]
+                        + [{"name": a, "mode": "once"} for a in onetime],
+                    }
+                )
+        if not networks:
+            print("No safe apps configured.")
+        return {"ok": True, "networks": networks}
+
+    @json_flag
+    def kill_list_mode(self, ssid_filter: str = "") -> dict:
+        """List apps marked for auto-kill."""
+        networks: list[dict] = []
+        for ssid, data in self.data_manager.usage_data.items():
+            if ssid_filter and ssid != ssid_filter:
+                continue
+            all_kill = list(data.get("kill_apps", []))
+            onetime = data.get("kill_apps_onetime", [])
+            if all_kill or onetime:
+                print(f"\n{ssid}:")
+                for app in all_kill:
+                    print(f"  {app} (always)")
+                for app in onetime:
+                    print(f"  {app} (once)")
+                networks.append(
+                    {
+                        "ssid": ssid,
+                        "apps": [{"name": a, "mode": "always"} for a in all_kill]
+                        + [{"name": a, "mode": "once"} for a in onetime],
+                    }
+                )
+        if not networks:
+            print("No apps marked for auto-kill.")
+        return {"ok": True, "networks": networks}
+
+    @json_flag
+    def trusted_gateways_mode(self, ssid_filter: str = "") -> dict:
+        """List trusted gateways."""
+        networks: list[dict] = []
+        for ssid, data in self.data_manager.usage_data.items():
+            if ssid_filter and ssid != ssid_filter:
+                continue
+            gateways = data.get("known_gateways", [])
+            if gateways:
+                print(f"\n{ssid}:")
+                for gw in gateways:
+                    vendor = gw.get("vendor") or ""
+                    mac = gw.get("mac") or ""
+                    ip = gw.get("ip", "")
+                    if vendor:
+                        print(f"  {ip} ({mac}) [{vendor}]" if mac else f"  {ip} [{vendor}]")
+                    else:
+                        print(f"  {ip} ({mac})" if mac else f"  {ip}")
+                networks.append({"ssid": ssid, "gateways": list(gateways)})
+        if not networks:
+            print("No trusted gateways configured.")
+        return {"ok": True, "networks": networks}
+
+    @json_flag
+    def blocked_gateways_mode(self, ssid_filter: str = "") -> dict:
+        """List blocked gateways (notifications suppressed)."""
+        networks: list[dict] = []
+        for ssid, data in self.data_manager.usage_data.items():
+            if ssid_filter and ssid != ssid_filter:
+                continue
+            gateways = data.get("blocked_gateways", [])
+            if gateways:
+                print(f"\n{ssid}:")
+                for gw in gateways:
+                    vendor = gw.get("vendor") or ""
+                    mac = gw.get("mac") or ""
+                    ip = gw.get("ip", "")
+                    if vendor:
+                        print(f"  {ip} ({mac}) [{vendor}]" if mac else f"  {ip} [{vendor}]")
+                    else:
+                        print(f"  {ip} ({mac})" if mac else f"  {ip}")
+                networks.append({"ssid": ssid, "gateways": list(gateways)})
+        if not networks:
+            print("No blocked gateways configured.")
+        return {"ok": True, "networks": networks}
+
+    @json_flag
+    def trust_gateway(self, ssid: str, gateway_ip: str, mac: str = "") -> dict:
+        """Trust a gateway (MITM protection)."""
+        self.data_manager.add_known_gateway(ssid, gateway_ip, mac or "")
+        print(f"✓ Trusted gateway {gateway_ip} on {ssid}")
+        return {"ok": True, "ssid": ssid, "gateway_ip": gateway_ip, "mac": mac}
+
+    @json_flag
+    def block_gateway(self, ssid: str, gateway_ip: str, mac: str = "") -> dict:
+        """Block a gateway (suppress notifications)."""
+        self.data_manager.add_blocked_gateway(ssid, gateway_ip, mac or "")
+        print(f"✓ Blocked gateway {gateway_ip} on {ssid}")
+        return {"ok": True, "ssid": ssid, "gateway_ip": gateway_ip, "mac": mac}
+
+    @json_flag
+    def unblock_gateway(self, ssid: str, gateway_ip: str) -> dict:
+        """Unblock a gateway."""
+        removed = self.data_manager.remove_blocked_gateway(ssid, gateway_ip)
+        if removed:
+            print(f"✓ Unblocked gateway {gateway_ip} on {ssid}")
+            return {"ok": True, "ssid": ssid, "gateway_ip": gateway_ip}
+        print(f"Gateway {gateway_ip} not found in blocked list for {ssid}")
+        return {"ok": False, "ssid": ssid, "gateway_ip": gateway_ip}
+
+    @json_flag
+    def untrust_gateway(self, ssid: str, gateway_ip: str) -> dict:
+        """Remove a trusted gateway."""
+        removed = self.data_manager.remove_known_gateway(ssid, gateway_ip)
+        if removed:
+            print(f"✓ Removed trusted gateway {gateway_ip} on {ssid}")
+            return {"ok": True, "ssid": ssid, "gateway_ip": gateway_ip}
+        print(f"Gateway {gateway_ip} not found in trusted list for {ssid}")
+        return {"ok": False, "ssid": ssid, "gateway_ip": gateway_ip}
 
     def _request_shutdown(self):
         """Called from signal handler — MUST be safe (no I/O, no blocking)."""
@@ -758,12 +1250,19 @@ class WiFiTracker:
             time.sleep(min(0.1, remaining))
 
     def _cleanup(self):
-        """Cleanup resources"""
-        if not self.running:
-            return
+        """Cleanup resources.
+
+        Called on every shutdown path (daemon loop exit, watch Ctrl+C, main's
+        KeyboardInterrupt handler). Always persists pending data and removes the
+        PID file — previously the guard here skipped both once ``running`` was
+        already False, so a normal shutdown dropped the final save and left a
+        stale PID file behind.
+        """
         self.running = False
-        self.data_manager.save_data()
-        self.process_manager.remove_pid_file()
+        with contextlib.suppress(Exception):
+            self.data_manager.save_data()
+        with contextlib.suppress(Exception):
+            self.process_manager.remove_pid_file()
 
     def _log_info(self, message: str) -> None:
         """Log info message to log file."""
@@ -834,6 +1333,7 @@ def main():
     wifi-tracker trust-gateway HomeWiFi 10.0.0.1 Trust your router
     wifi-tracker mark-safe HomeWiFi firefox --always  Always allow firefox
     wifi-tracker top-apps uv                    Show uv's command usage (uv add, uv sync…)
+    wifi-tracker top-apps --days 7             Top apps over the last 7 days
     wifi-tracker today                          Quick status check
 """,
     )
@@ -890,6 +1390,12 @@ def main():
         "app",
         nargs="?",
         help="App name to show its command breakdown (requires root collector)",
+    )
+    top_apps_p.add_argument(
+        "--days",
+        type=int,
+        default=0,
+        help="Aggregate the last N days of persisted history (e.g. 7) instead of the live snapshot",
     )
     subparsers.add_parser("networks", help="Show saved networks")
 
@@ -977,6 +1483,8 @@ def main():
     perapp_sub.add_parser("remove", help="Remove root collector service")
     perapp_sub.add_parser("status", help="Show collector status")
 
+    _inject_json_flag(parser)
+
     args = parser.parse_args()
 
     if not args.command:
@@ -1002,6 +1510,7 @@ def main():
 
     # Create tracker instance
     tracker = WiFiTracker(args.interface, args.interval)
+    tracker._json_output = args.json
 
     try:
         if command == "daemon":
@@ -1028,24 +1537,11 @@ def main():
                     custom_start_date = datetime.now() - timedelta(days=days)
                     custom_end_date = datetime.now()
             if args.all:
-                if args.json:
-                    stats_data = tracker.display_manager.format_stats_json(
-                        tracker.data_manager.usage_data,
-                        tracker.data_manager.limits_data,
-                        tracker.monitor.get_current_ssid(),
-                    )
-                    tracker.display_manager.output_json(stats_data)
-                else:
-                    tracker.display_manager.print_detailed_stats(
-                        tracker.data_manager.usage_data,
-                        tracker.data_manager.limits_data,
-                        custom_start_date=custom_start_date,
-                        custom_end_date=custom_end_date,
-                    )
+                tracker.status_all_mode(custom_start_date, custom_end_date)
             else:
                 tracker.status_mode(custom_start_date, custom_end_date)
         elif command == "top-apps":
-            tracker.top_apps_mode(getattr(args, "app", "") or "")
+            tracker.top_apps_mode(getattr(args, "app", "") or "", getattr(args, "days", 0))
         elif command == "stop":
             tracker.stop_daemon()
         elif command == "networks":
@@ -1067,190 +1563,30 @@ def main():
         elif command == "perapp":
             tracker._perapp_interface = getattr(args, "interface", "")
             tracker.perapp_mode(getattr(args, "perapp_action", "status") or "status")
-        elif command == "mark-safe":
-            tracker.data_manager.mark_app_safe(args.ssid, args.app_name, args.always)
-            mode = "always" if args.always else "once"
-            print(f"✓ Marked '{args.app_name}' as safe ({mode}) on {args.ssid}")
-        elif command == "kill-app":
-            # Kill immediately and optionally mark for future auto-kill
-            killed = tracker.data_manager.kill_app(args.app_name)
-            if killed:
-                print(f"✓ Killed {killed} process(es) named '{args.app_name}'")
-            else:
-                print(f"No running processes found for '{args.app_name}'")
-            if args.always:
-                tracker.data_manager.mark_app_kill(args.ssid, args.app_name, always=True)
-                print(f"✓ Will auto-kill '{args.app_name}' when exceeding limit on {args.ssid}")
-            else:
-                tracker.data_manager.mark_app_kill(args.ssid, args.app_name, always=False)
-                print(f"✓ Will kill '{args.app_name}' once when exceeding limit on {args.ssid}")
-        elif command == "trust-gateway":
-            tracker.data_manager.add_known_gateway(args.ssid, args.gateway_ip, args.mac or "")
-            print(f"✓ Trusted gateway {args.gateway_ip} on {args.ssid}")
-        elif command == "block-gateway":
-            tracker.data_manager.add_blocked_gateway(args.ssid, args.gateway_ip, args.mac or "")
-            print(f"✓ Blocked gateway {args.gateway_ip} on {args.ssid}")
-        elif command == "unblock-gateway":
-            removed = tracker.data_manager.remove_blocked_gateway(args.ssid, args.gateway_ip)
-            if removed:
-                print(f"✓ Unblocked gateway {args.gateway_ip} on {args.ssid}")
-            else:
-                print(f"Gateway {args.gateway_ip} not found in blocked list for {args.ssid}")
-        elif command == "untrust-gateway":
-            removed = tracker.data_manager.remove_known_gateway(args.ssid, args.gateway_ip)
-            if removed:
-                print(f"✓ Removed trusted gateway {args.gateway_ip} on {args.ssid}")
-            else:
-                print(f"Gateway {args.gateway_ip} not found in trusted list for {args.ssid}")
-        elif command == "safe-apps":
-            ssid_filter = args.ssid
-            found = False
-            for ssid, data in tracker.data_manager.usage_data.items():
-                if ssid_filter and ssid != ssid_filter:
-                    continue
-                all_safe = list(data.get("safe_apps", []))
-                onetime = data.get("safe_apps_onetime", [])
-                if all_safe or onetime:
-                    found = True
-                    print(f"\n{ssid}:")
-                    for app in all_safe:
-                        print(f"  {app} (always)")
-                    for app in onetime:
-                        print(f"  {app} (once)")
-            if not found:
-                print("No safe apps configured.")
-        elif command == "kill-list":
-            ssid_filter = args.ssid
-            found = False
-            for ssid, data in tracker.data_manager.usage_data.items():
-                if ssid_filter and ssid != ssid_filter:
-                    continue
-                all_kill = list(data.get("kill_apps", []))
-                onetime = data.get("kill_apps_onetime", [])
-                if all_kill or onetime:
-                    found = True
-                    print(f"\n{ssid}:")
-                    for app in all_kill:
-                        print(f"  {app} (always)")
-                    for app in onetime:
-                        print(f"  {app} (once)")
-            if not found:
-                print("No apps marked for auto-kill.")
-        elif command == "trusted-gateways":
-            ssid_filter = args.ssid
-            found = False
-            for ssid, data in tracker.data_manager.usage_data.items():
-                if ssid_filter and ssid != ssid_filter:
-                    continue
-                gateways = data.get("known_gateways", [])
-                if gateways:
-                    found = True
-                    print(f"\n{ssid}:")
-                    for gw in gateways:
-                        vendor = gw.get("vendor") or ""
-                        mac = gw.get("mac") or ""
-                        ip = gw.get("ip", "")
-                        if vendor:
-                            print(f"  {ip} ({mac}) [{vendor}]" if mac else f"  {ip} [{vendor}]")
-                        else:
-                            print(f"  {ip} ({mac})" if mac else f"  {ip}")
-            if not found:
-                print("No trusted gateways configured.")
-        elif command == "blocked-gateways":
-            ssid_filter = args.ssid
-            found = False
-            for ssid, data in tracker.data_manager.usage_data.items():
-                if ssid_filter and ssid != ssid_filter:
-                    continue
-                gateways = data.get("blocked_gateways", [])
-                if gateways:
-                    found = True
-                    print(f"\n{ssid}:")
-                    for gw in gateways:
-                        vendor = gw.get("vendor") or ""
-                        mac = gw.get("mac") or ""
-                        ip = gw.get("ip", "")
-                        if vendor:
-                            print(f"  {ip} ({mac}) [{vendor}]" if mac else f"  {ip} [{vendor}]")
-                        else:
-                            print(f"  {ip} ({mac})" if mac else f"  {ip}")
-            if not found:
-                print("No blocked gateways configured.")
         elif command == "today":
-            measurement = tracker.monitor.get_measurement()
-            current_ssid = measurement.get("ssid") if measurement else None
-            if not current_ssid:
-                print("Not connected to any network.")
-            else:
-                ssid_data = tracker.data_manager.usage_data.get(current_ssid, {})
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                daily_data = ssid_data.get("daily", {}).get(today_str, {})
-                today_usage = daily_data.get("rx", 0) + daily_data.get("tx", 0)
-                total = ssid_data.get("total_rx", 0) + ssid_data.get("total_tx", 0)
-                now = datetime.now()
-                midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                secs = (now - midnight).total_seconds()
-                if secs > 0:
-                    rate_down = daily_data.get("rx", 0) / secs
-                    rate_up = daily_data.get("tx", 0) / secs
-                else:
-                    rate_down = 0.0
-                    rate_up = 0.0
-                limit_info = tracker.data_manager.limits_data.get(current_ssid, {})
-                limit = limit_info.get("limit", 0)
-                top_app = ""
-                try:
-                    apps = tracker.process_manager.get_top_network_apps(limit=1)
-                    if apps:
-                        top_app = apps[0].get("name", "")
-                except Exception:
-                    pass
-                if args.json:
-                    status_data = tracker.display_manager.format_status_json(
-                        current_ssid,
-                        today_usage,
-                        total,
-                        rate_up,
-                        rate_down,
-                        limit,
-                        top_app,
-                        "Today",
-                    )
-                    tracker.display_manager.output_json(status_data)
-                else:
-                    tracker.display_manager.print_quick_status(
-                        current_ssid,
-                        today_usage,
-                        total,
-                        rate_up,
-                        rate_down,
-                        limit,
-                        top_app,
-                        "Today",
-                    )
+            tracker.today_mode(getattr(args, "range_str", "24h"))
         elif command == "graph":
-            target_ssid = getattr(args, "ssid", None)
-            if not target_ssid:
-                measurement = tracker.monitor.get_measurement()
-                target_ssid = measurement.get("ssid") if measurement else None
-            if not target_ssid:
-                print("Not connected to any network. Usage: wifi-tracker graph SSID")
-            else:
-                tracker.data_manager.load_data()
-                range_str = getattr(args, "range_str", "24h")
-                hourly = tracker.data_manager.get_usage_for_graph(target_ssid, range_str)
-                tracker.display_manager.print_ascii_graph(
-                    hourly, target_ssid, range_label=range_str
-                )
-                if not tracker.process_manager.is_daemon_running():
-                    if tracker.display_manager.console:
-                        tracker.display_manager.console.print(
-                            "  [yellow]⚠ Daemon not running — data may be incomplete, start with: wifi-tracker daemon[/]"
-                        )
-                    else:
-                        print(
-                            "  ⚠ Daemon not running — data may be incomplete, start with: wifi-tracker daemon"
-                        )
+            tracker.graph_mode(getattr(args, "ssid", None), getattr(args, "range_str", "24h"))
+        elif command == "mark-safe":
+            tracker.mark_safe(args.ssid, args.app_name, args.always)
+        elif command == "kill-app":
+            tracker.kill_app(args.ssid, args.app_name, args.always)
+        elif command == "trust-gateway":
+            tracker.trust_gateway(args.ssid, args.gateway_ip, args.mac or "")
+        elif command == "block-gateway":
+            tracker.block_gateway(args.ssid, args.gateway_ip, args.mac or "")
+        elif command == "unblock-gateway":
+            tracker.unblock_gateway(args.ssid, args.gateway_ip)
+        elif command == "untrust-gateway":
+            tracker.untrust_gateway(args.ssid, args.gateway_ip)
+        elif command == "safe-apps":
+            tracker.safe_apps_mode(args.ssid)
+        elif command == "kill-list":
+            tracker.kill_list_mode(args.ssid)
+        elif command == "trusted-gateways":
+            tracker.trusted_gateways_mode(args.ssid)
+        elif command == "blocked-gateways":
+            tracker.blocked_gateways_mode(args.ssid)
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
@@ -1293,6 +1629,7 @@ _COMMAND_FLAGS = {
     "status": ["--all", "--from-date", "--to-date", "--range"],
     "graph": ["--range", "--from-date", "--to-date"],
     "today": ["--range"],
+    "top-apps": ["--days"],
     "daemon": ["--interface", "--interval"],
     "watch": ["--interface", "--interval"],
     "perapp": ["--interface"],

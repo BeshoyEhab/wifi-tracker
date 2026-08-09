@@ -56,26 +56,12 @@ class ProcessManager:
         try:
             for proc in psutil.process_iter(["pid", "name", "cmdline"]):
                 try:
-                    # Check if process name or command line contains our script
                     cmdline = proc.info.get("cmdline", [])
                     if not cmdline:
                         continue
 
-                    # Convert cmdline to string for easier matching
-                    cmdline_str = " ".join(cmdline)
-
-                    # Match various ways the script might be invoked
-                    if (
-                        any(
-                            [
-                                self.script_name in cmdline_str,
-                                "wifi-tracker" in cmdline_str,
-                                "wifi_tracker" in cmdline_str,
-                                any("wifi-tracker" in arg for arg in cmdline),
-                                any("wifi_tracker" in arg for arg in cmdline),
-                            ]
-                        )
-                        and proc.pid != os.getpid()
+                    if proc.pid != os.getpid() and self._is_wifi_tracker_process(
+                        cmdline, proc.info.get("name", ""), self.script_name
                     ):
                         instances.append(proc)
 
@@ -90,6 +76,23 @@ class ProcessManager:
             self._log_error(f"Error finding instances: {e}")
 
         return instances
+
+    @staticmethod
+    def _is_wifi_tracker_process(cmdline: list[str], name: str, script_name: str = "") -> bool:
+        """True if a process is a wifi-tracker CLI runner.
+
+        Matches the console script by executable name, a ``python -m
+        wifi_tracker_modules.cli`` invocation, or a direct path to the CLI module.
+        Deliberately does *not* substring-match the command line, so an editor,
+        shell, or pager that merely mentions "wifi-tracker" is never killed. The
+        separate per-app collector service (perapp_collector.py) is not matched
+        either.
+        """
+        if name and name in (script_name, "wifi-tracker"):
+            return True
+        if cmdline[1:3] == ["-m", "wifi_tracker_modules.cli"]:
+            return True
+        return any(arg.endswith("wifi_tracker_modules/cli.py") for arg in cmdline)
 
     def kill_all_instances(self, exclude_current: bool = True) -> int:
         """
