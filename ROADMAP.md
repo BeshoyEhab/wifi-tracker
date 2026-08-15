@@ -1,6 +1,6 @@
 # Roadmap to v1.0.0
 
-## v0.1.0 — Public Release (Current)
+## v0.1.0 — Public Release
 - [x] Core monitoring (rates, session, lifetime)
 - [x] Daemon mode with systemd support
 - [x] Watch mode with Rich dashboard
@@ -16,7 +16,7 @@
 - [x] README with demo GIF
 - [x] CHANGELOG, CONTRIBUTING, pre-commit hooks
 
-## v0.2.0 — Test Coverage & Polish
+## v0.2.0 — Test Coverage & Polish (Current)
 - [x] Unit tests for `cli.py` (arg parsing, subcommands)
 - [x] Unit tests for `process_manager.py` (daemon, PID)
 - [x] Unit tests for `display_manager.py` (formatting, graph)

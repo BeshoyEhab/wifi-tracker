@@ -4,16 +4,33 @@ Handles data persistence, validation, and management
 """
 
 import contextlib
-import fcntl
 import json
-import os
+import re
 import shutil
-from collections.abc import Iterator
+import sqlite3
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .config import Config
+
+_RANGE_RE = re.compile(r"^(\d+)\s*([hdwmM])$")
+
+
+def parse_range(range_str: str) -> tuple[str, int] | None:
+    """Parse a --range string like '45m', '14h', '7d', '2w', '3M'.
+
+    Returns (unit, count) with unit in {'h', 'd', 'w', 'm', 'M'} where 'm' is
+    minutes and 'M' is months (the standard lowercase-minute / uppercase-month
+    distinction). Returns None if the string is not a valid range.
+    """
+    if not range_str:
+        return None
+    match = _RANGE_RE.match(range_str.strip())
+    if not match:
+        return None
+    return match.group(2), int(match.group(1))
 
 
 class DataManager:
@@ -21,8 +38,9 @@ class DataManager:
     Manages WiFi usage data persistence and validation.
 
     Attributes:
-        data_file (Path): Path to the main usage data JSON file.
-        limits_file (Path): Path to the limits data JSON file.
+        data_file (Path): Legacy JSON usage-data path (migration source).
+        limits_file (Path): Legacy JSON limits path (migration source).
+        db_file (Path): SQLite database path used for actual storage.
         usage_data (Dict): In-memory storage of usage data.
         limits_data (Dict): In-memory storage of limits data.
     """
@@ -31,12 +49,18 @@ class DataManager:
         """
         Initialize the Data Manager.
 
+        Storage is SQLite-backed. The legacy JSON file (``data_file``) is kept
+        as a migration source: the first run with real data imports it into the
+        database and renames it to ``.migrated``.
+
         Args:
-            data_file (str, optional): Path to the WiFi usage data file.
-            limits_file (str, optional): Path to the data limits file.
+            data_file (str, optional): Legacy JSON usage-data path (derives the
+                ``.db`` path used for actual storage).
+            limits_file (str, optional): Legacy JSON limits path (migrated once).
         """
         self.data_file = Path(data_file) if data_file else Config.get_data_file()
         self.limits_file = Path(limits_file) if limits_file else Config.get_limits_file()
+        self.db_file = self.data_file.with_suffix(".db")
 
         # Check for legacy data and migrate if needed
         self._check_and_migrate_legacy_data()
@@ -52,6 +76,18 @@ class DataManager:
             "threshold_bytes": 5 * 1024**3,  # 5GB default
             "window_hours": 1,  # 1 hour default
         }
+        # (ssid, date) buckets mutated in memory but not yet persisted.
+        self._dirty_days: set[tuple[str, str]] = set()
+        # SSIDs whose state blob changed in memory; only these are rewritten on
+        # save so a short-lived CLI process can't clobber the daemon's counters
+        # for SSIDs it never touched.
+        self._dirty_ssids: set[str] = set()
+        # Per (ssid, app): how many in-memory app_usage entries are already in
+        # the database. Only the tail beyond this watermark is inserted on save.
+        self._synced: dict[tuple[str, str], int] = {}
+
+        self._init_db()
+        self._migrate_from_json_if_needed()
 
         # Load existing data
         self.load_data()
@@ -69,46 +105,238 @@ class DataManager:
         "kill_apps_onetime",
     )
 
-    @staticmethod
-    def _lock_file_for(path: Path) -> Path:
-        """Dedicated lock file so readers and writers contend on one stable inode."""
-        return path.with_name(path.name + ".lock")
+    _SCHEMA = """
+    CREATE TABLE IF NOT EXISTS ssids (
+        ssid TEXT PRIMARY KEY,
+        state TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS daily (
+        ssid TEXT NOT NULL,
+        date TEXT NOT NULL,
+        rx INTEGER NOT NULL DEFAULT 0,
+        tx INTEGER NOT NULL DEFAULT 0,
+        sessions INTEGER NOT NULL DEFAULT 0,
+        first_connection TEXT,
+        last_connection TEXT,
+        peak_rx_rate REAL NOT NULL DEFAULT 0,
+        peak_tx_rate REAL NOT NULL DEFAULT 0,
+        connection_duration INTEGER NOT NULL DEFAULT 0,
+        data_points INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (ssid, date)
+    );
+    CREATE TABLE IF NOT EXISTS hourly (
+        ssid TEXT NOT NULL,
+        date TEXT NOT NULL,
+        hour TEXT NOT NULL,
+        total INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (ssid, date, hour)
+    );
+    CREATE TABLE IF NOT EXISTS minutely (
+        ssid TEXT NOT NULL,
+        date TEXT NOT NULL,
+        minute TEXT NOT NULL,
+        total INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (ssid, date, minute)
+    );
+    CREATE TABLE IF NOT EXISTS app_usage (
+        ssid TEXT NOT NULL,
+        app TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        sent INTEGER NOT NULL DEFAULT 0,
+        recv INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_app_usage_ssid_ts ON app_usage(ssid, ts);
+    CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """
+
+    def _init_db(self) -> None:
+        """Open the SQLite database and ensure the schema exists."""
+        self.db_file.parent.mkdir(parents=True, exist_ok=True)
+        # autocommit mode: no implicit transactions, so DML scattered across the
+        # codebase never leaks an open transaction. Multi-statement writes use
+        # explicit BEGIN IMMEDIATE/COMMIT via _write_transaction.
+        self._conn = sqlite3.connect(str(self.db_file), timeout=10.0, autocommit=True)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=10000")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.executescript(self._SCHEMA)
 
     @contextlib.contextmanager
-    def _locked(self, path: Path, exclusive: bool = False) -> Iterator[None]:
-        """Hold a flock on a stable lock file for the duration of the block.
+    def _write_transaction(self):
+        """Run a block inside one SQLite write transaction (commit or rollback).
 
-        Writers previously flocked a throwaway .tmp inode while readers locked the
-        target inode — the two never contended, so concurrent writers clobbered
-        each other. Locking a dedicated, never-replaced .lock file makes every
-        read and write atomic with respect to every other read/write.
+        Uses explicit BEGIN IMMEDIATE / COMMIT SQL because the connection is in
+        autocommit mode where Connection.commit() is a no-op.
         """
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
-            lock_path = self._lock_file_for(path)
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            yield  # Lock unavailable (e.g. read-only fs) — degrade gracefully
+            yield self._conn
+            self._conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def _migrate_from_json_if_needed(self) -> None:
+        """Import legacy JSON data into SQLite once, then archive the JSON."""
+        migrated = self._conn.execute("SELECT 1 FROM meta WHERE key='migrated'").fetchone()
+        if migrated or not (self.data_file.exists() or self.limits_file.exists()):
             return
-        with open(lock_path, "a+") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+        metadata: dict[str, Any] = {}
+        raw: dict[str, Any] | None = None
+        if self.data_file.exists():
             try:
-                yield
-            finally:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fh, fcntl.LOCK_UN)
+                raw = json.loads(self.data_file.read_text())
+            except (OSError, ValueError):
+                raw = None
+            if isinstance(raw, dict):
+                raw_metadata = raw.pop("_metadata", {})
+                if isinstance(raw_metadata, dict):
+                    metadata = raw_metadata
+
+        try:
+            limits = json.loads(self.limits_file.read_text())
+        except (OSError, ValueError):
+            limits = {}
+        if not isinstance(limits, dict):
+            limits = {}
+
+        if not isinstance(raw, dict) or not raw:
+            # Empty placeholder (or unreadable) — import just the limits and any
+            # metadata (e.g. alert settings), then mark migrated. The empty files
+            # are deliberately left in place: the 'migrated' flag stops re-import,
+            # and archiving them here would make the next run's
+            # _check_and_migrate_legacy_data re-trigger (data_file would be gone).
+            with self._write_transaction():
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('limits', ?)",
+                    (json.dumps(limits),),
+                )
+                if metadata:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES('_metadata', ?)",
+                        (json.dumps(metadata),),
+                    )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('migrated', '1')"
+                )
+            return
+
+        print("🗄️  Migrating wifi_usage.json → wifi_usage.db ...", file=sys.stderr)
+
+        with self._write_transaction():
+            for ssid, ssid_data in raw.items():
+                if not isinstance(ssid_data, dict):
+                    continue
+                state = {k: v for k, v in ssid_data.items() if k not in ("daily", "app_usage")}
+                app_usage = ssid_data.get("app_usage", {})
+                if not isinstance(app_usage, dict):
+                    app_usage = {}
+                app_pids = {
+                    name: data.get("pids", {})
+                    for name, data in app_usage.items()
+                    if isinstance(data, dict) and data.get("pids")
+                }
+                state["app_pids"] = app_pids
+                self._conn.execute(
+                    "INSERT INTO ssids(ssid, state) VALUES(?, ?)", (ssid, json.dumps(state))
+                )
+
+                daily = ssid_data.get("daily", {})
+                if not isinstance(daily, dict):
+                    daily = {}
+                for date, day in daily.items():
+                    if not isinstance(day, dict):
+                        continue
+                    self._conn.execute(
+                        "INSERT INTO daily(ssid, date, rx, tx, sessions, first_connection, "
+                        "last_connection, peak_rx_rate, peak_tx_rate, connection_duration, "
+                        "data_points) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            ssid,
+                            date,
+                            day.get("rx", 0),
+                            day.get("tx", 0),
+                            day.get("sessions", 0),
+                            day.get("first_connection"),
+                            day.get("last_connection"),
+                            day.get("peak_rx_rate", 0),
+                            day.get("peak_tx_rate", 0),
+                            day.get("connection_duration", 0),
+                            day.get("data_points", 0),
+                        ),
+                    )
+                    for hour, total in (day.get("hourly") or {}).items():
+                        self._conn.execute(
+                            "INSERT INTO hourly(ssid, date, hour, total) VALUES(?,?,?,?)",
+                            (ssid, date, hour, total),
+                        )
+                    for minute, total in (day.get("minutely") or {}).items():
+                        self._conn.execute(
+                            "INSERT INTO minutely(ssid, date, minute, total) VALUES(?,?,?,?)",
+                            (ssid, date, minute, total),
+                        )
+
+                for name, data in app_usage.items():
+                    if not isinstance(data, dict):
+                        continue
+                    entries = data.get("entries")
+                    if not isinstance(entries, list):
+                        continue
+                    self._conn.executemany(
+                        "INSERT INTO app_usage(ssid, app, ts, sent, recv) VALUES(?,?,?,?,?)",
+                        [
+                            (ssid, name, e.get("ts"), e.get("sent", 0), e.get("recv", 0))
+                            for e in entries
+                            if isinstance(e, dict)
+                        ],
+                    )
+
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('limits', ?)",
+                (json.dumps(limits),),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('_metadata', ?)",
+                (json.dumps(metadata),),
+            )
+            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('migrated', '1')")
+
+        # Archive the imported JSON so it isn't re-read.
+        self._archive_legacy_files()
+
+    def _archive_legacy_files(self) -> None:
+        """Rename the imported JSON files so they aren't re-read on later runs."""
+        with contextlib.suppress(OSError):
+            self.data_file.rename(self.data_file.with_name(self.data_file.name + ".migrated"))
+        with contextlib.suppress(OSError):
+            self.limits_file.rename(self.limits_file.with_name(self.limits_file.name + ".migrated"))
 
     def _read_raw_data(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """Read the raw on-disk usage data without validation or migration."""
-        try:
-            with open(self.data_file) as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return None
-        if not isinstance(data, dict):
-            return None
-        metadata = data.pop("_metadata", {})
-        if not isinstance(metadata, dict):
-            metadata = {}
+        """Read per-SSID state blobs and metadata from the database."""
+        data: dict[str, Any] = {}
+        for ssid, state_json in self._conn.execute("SELECT ssid, state FROM ssids"):
+            try:
+                state = json.loads(state_json)
+            except (ValueError, TypeError):
+                state = {}
+            if not isinstance(state, dict):
+                state = {}
+            data[ssid] = state
+
+        metadata: dict[str, Any] = {}
+        row = self._conn.execute("SELECT value FROM meta WHERE key='_metadata'").fetchone()
+        if row:
+            try:
+                metadata = json.loads(row[0])
+            except (ValueError, TypeError):
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
         return data, metadata
 
     def _merge_config_from_disk(self) -> None:
@@ -140,6 +368,7 @@ class DataManager:
 
         if "alert_settings" in fresh_metadata and ("", "alert_settings") not in self._dirty_config:
             self._metadata["alert_settings"] = fresh_metadata["alert_settings"]
+            self._load_alert_settings()  # keep the daemon's runtime copy in sync
         self._dirty_config.clear()
 
     def _check_and_migrate_legacy_data(self) -> None:
@@ -154,126 +383,300 @@ class DataManager:
         legacy_limits = Path.home() / ".cache" / "wifi_limits.json"
 
         if legacy_data.exists():
-            print(f"📦 Migrating data from {legacy_data} to {self.data_file}...")
+            print(f"📦 Migrating data from {legacy_data} to {self.data_file}...", file=sys.stderr)
             try:
                 self.data_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(legacy_data), str(self.data_file))
                 if legacy_limits.exists():
                     shutil.move(str(legacy_limits), str(self.limits_file))
-                print("✅ Migration successful")
+                print("✅ Migration successful", file=sys.stderr)
             except Exception as e:
                 print(f"❌ Migration failed: {e}")
 
     def load_data(self) -> dict[str, Any]:
         """
-        Load usage data from file with file locking.
+        Load usage data from the SQLite database.
 
         Returns:
             Dict[str, Any]: The loaded usage data.
         """
-        with self._locked(self.data_file):
-            return self._load_data_unlocked()
+        return self._load_data_unlocked()
 
     def _load_data_unlocked(self) -> dict[str, Any]:
-        """Read usage data from disk. Caller must hold the data-file lock."""
-        try:
-            if self.data_file.exists():
-                with open(self.data_file) as f:
-                    data = json.load(f)
+        """Rebuild the in-memory usage data from the database."""
+        self.usage_data = {}
+        self._synced = {}
+        self._dirty_days = set()
+        self._dirty_ssids = set()
 
-                if "_metadata" in data:
-                    self._metadata = data["_metadata"]
-                    del data["_metadata"]
-                else:
-                    self._metadata = {}
+        row = self._conn.execute("SELECT value FROM meta WHERE key='_metadata'").fetchone()
+        self._metadata = {}
+        if row:
+            try:
+                meta = json.loads(row[0])
+                if isinstance(meta, dict):
+                    self._metadata = meta
+            except (ValueError, TypeError):
+                pass
 
-                self.usage_data = self._validate_and_migrate_data(data)
-            else:
-                self.usage_data = {}
-                self._metadata = {}
+        raw: dict[str, Any] = {}
+        state_by_ssid: dict[str, dict[str, Any]] = {}
+        for ssid, state_json in self._conn.execute("SELECT ssid, state FROM ssids"):
+            try:
+                state = json.loads(state_json)
+            except (ValueError, TypeError):
+                state = {}
+            if not isinstance(state, dict):
+                state = {}
+            state_by_ssid[ssid] = state
+            raw[ssid] = {
+                **{k: v for k, v in state.items() if k != "app_pids"},
+                "daily": {},
+                "app_usage": {},
+            }
 
-        except (json.JSONDecodeError, FileNotFoundError, PermissionError) as e:
-            print(f"Warning: Could not load data file: {e}")
-            self.usage_data = {}
-            self._metadata = {}
+        for (
+            ssid,
+            date,
+            rx,
+            tx,
+            sessions,
+            first_c,
+            last_c,
+            prx,
+            ptx,
+            cdur,
+            dpoints,
+        ) in self._conn.execute(
+            "SELECT ssid, date, rx, tx, sessions, first_connection, last_connection, "
+            "peak_rx_rate, peak_tx_rate, connection_duration, data_points FROM daily"
+        ):
+            if ssid not in raw:
+                continue
+            raw[ssid]["daily"][date] = {
+                "rx": rx,
+                "tx": tx,
+                "sessions": sessions,
+                "first_connection": first_c,
+                "last_connection": last_c,
+                "date": date,
+                "peak_rx_rate": prx,
+                "peak_tx_rate": ptx,
+                "connection_duration": cdur,
+                "data_points": dpoints,
+                "hourly": {},
+                "minutely": {},
+            }
 
+        for ssid, date, hour, total in self._conn.execute(
+            "SELECT ssid, date, hour, total FROM hourly"
+        ):
+            if ssid in raw and date in raw[ssid]["daily"]:
+                raw[ssid]["daily"][date].setdefault("hourly", {})[hour] = total
+        for ssid, date, minute, total in self._conn.execute(
+            "SELECT ssid, date, minute, total FROM minutely"
+        ):
+            if ssid in raw and date in raw[ssid]["daily"]:
+                raw[ssid]["daily"][date].setdefault("minutely", {})[minute] = total
+
+        # App usage: load a rolling window into memory (alert windows are hours
+        # to a couple of days); arbitrary ranges are queried from the DB on
+        # demand via get_app_usage_range.
+        cutoff = (datetime.now() - timedelta(days=Config.APP_LOAD_DAYS)).isoformat()
+        for ssid, app, ts, sent, recv in self._conn.execute(
+            "SELECT ssid, app, ts, sent, recv FROM app_usage WHERE ts >= ? ORDER BY ts",
+            (cutoff,),
+        ):
+            if ssid not in raw:
+                continue
+            au = raw[ssid]["app_usage"].setdefault(app, {"entries": [], "pids": {}})
+            au["entries"].append({"ts": ts, "sent": sent, "recv": recv})
+
+        for ssid, state in state_by_ssid.items():
+            pids = state.get("app_pids", {})
+            if isinstance(pids, dict):
+                for app, pdata in pids.items():
+                    if app in raw[ssid]["app_usage"] and isinstance(pdata, dict):
+                        raw[ssid]["app_usage"][app]["pids"] = pdata
+
+        self.usage_data = self._validate_and_migrate_data(raw)
+        for ssid, ssid_data in self.usage_data.items():
+            for app, data in ssid_data.get("app_usage", {}).items():
+                if isinstance(data, dict):
+                    self._synced[(ssid, app)] = len(data.get("entries", []))
         return self.usage_data
 
     def load_limits(self) -> dict[str, Any]:
         """
-        Load limits data from file with file locking.
+        Load limits data from the database.
 
         Returns:
             Dict[str, Any]: The loaded limits data.
         """
-        try:
-            if self.limits_file.exists():
-                with self._locked(self.limits_file), open(self.limits_file) as f:
-                    self.limits_data = json.load(f)
-            else:
-                self.limits_data = {}
-
-        except (json.JSONDecodeError, FileNotFoundError, PermissionError) as e:
-            print(f"Warning: Could not load limits file: {e}")
-            self.limits_data = {}
-
+        self.limits_data = {}
+        row = self._conn.execute("SELECT value FROM meta WHERE key='limits'").fetchone()
+        if row:
+            try:
+                limits = json.loads(row[0])
+                if isinstance(limits, dict):
+                    self.limits_data = limits
+            except (ValueError, TypeError):
+                pass
         return self.limits_data
 
     def save_data(self) -> bool:
         """
-        Save usage data to file with file locking.
+        Persist usage data to the database incrementally.
+
+        Only the changed parts are written: per-SSID state blobs, buckets
+        mutated since the last save, and new app-usage entries. History is
+        never rewritten, so cost is independent of how much data exists.
 
         Returns:
             bool: True if save was successful, False otherwise.
         """
-        with self._locked(self.data_file, exclusive=True):
-            self._merge_config_from_disk()
-            return self._save_data_unlocked()
-
-    def _save_data_unlocked(self) -> bool:
-        """Write usage data to disk. Caller must hold the exclusive data-file lock."""
         try:
-            if self.data_file.exists():
-                backup_file = self.data_file.with_suffix(".json.bak")
-                with contextlib.suppress(OSError):
-                    shutil.copy2(self.data_file, backup_file)
-
-            data_to_save = self.usage_data.copy()
-            data_to_save["_metadata"] = self._metadata
-
-            tmp_file = self.data_file.with_suffix(".json.tmp")
-            with open(tmp_file, "w") as f:
-                json.dump(data_to_save, f, indent=2, default=str)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_file, self.data_file)
-
+            with self._write_transaction():
+                self._merge_config_from_disk()
+                self._save_data_unlocked()
             return True
-
-        except (PermissionError, OSError) as e:
+        except (sqlite3.Error, OSError) as e:
             print(f"Error saving data: {e}")
             return False
 
+    def _save_data_unlocked(self) -> bool:
+        """Write changed usage data to the DB. Caller holds the write transaction."""
+        # Only SSIDs this process actually mutated are rewritten — a short-lived
+        # CLI process (e.g. a gateway edit) must not clobber the daemon's newer
+        # counters for SSIDs it never touched.
+        for ssid in self._dirty_ssids:
+            ssid_data = self.usage_data.get(ssid)
+            if not isinstance(ssid_data, dict):
+                continue
+            state = {k: v for k, v in ssid_data.items() if k not in ("daily", "app_usage")}
+            app_pids = {
+                name: data.get("pids", {})
+                for name, data in ssid_data.get("app_usage", {}).items()
+                if isinstance(data, dict) and data.get("pids")
+            }
+            state["app_pids"] = app_pids
+            self._conn.execute(
+                "INSERT INTO ssids(ssid, state) VALUES(?, ?) "
+                "ON CONFLICT(ssid) DO UPDATE SET state=excluded.state",
+                (ssid, json.dumps(state)),
+            )
+        self._dirty_ssids.clear()
+
+        for ssid, date in list(self._dirty_days):
+            day = self.usage_data.get(ssid, {}).get("daily", {}).get(date)
+            self._conn.execute("DELETE FROM hourly WHERE ssid=? AND date=?", (ssid, date))
+            self._conn.execute("DELETE FROM minutely WHERE ssid=? AND date=?", (ssid, date))
+            if not isinstance(day, dict):
+                # Bucket removed from memory (cleanup) — clear its rows too.
+                self._conn.execute("DELETE FROM daily WHERE ssid=? AND date=?", (ssid, date))
+                continue
+            self._conn.execute(
+                "INSERT INTO daily(ssid, date, rx, tx, sessions, first_connection, "
+                "last_connection, peak_rx_rate, peak_tx_rate, connection_duration, "
+                "data_points) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(ssid, date) DO UPDATE SET "
+                "rx=excluded.rx, tx=excluded.tx, sessions=excluded.sessions, "
+                "first_connection=excluded.first_connection, "
+                "last_connection=excluded.last_connection, "
+                "peak_rx_rate=excluded.peak_rx_rate, "
+                "peak_tx_rate=excluded.peak_tx_rate, "
+                "connection_duration=excluded.connection_duration, "
+                "data_points=excluded.data_points",
+                (
+                    ssid,
+                    date,
+                    day.get("rx", 0),
+                    day.get("tx", 0),
+                    day.get("sessions", 0),
+                    day.get("first_connection"),
+                    day.get("last_connection"),
+                    day.get("peak_rx_rate", 0),
+                    day.get("peak_tx_rate", 0),
+                    day.get("connection_duration", 0),
+                    day.get("data_points", 0),
+                ),
+            )
+            for hour, total in (day.get("hourly") or {}).items():
+                self._conn.execute(
+                    "INSERT INTO hourly(ssid, date, hour, total) VALUES(?,?,?,?)",
+                    (ssid, date, hour, total),
+                )
+            for minute, total in (day.get("minutely") or {}).items():
+                self._conn.execute(
+                    "INSERT INTO minutely(ssid, date, minute, total) VALUES(?,?,?,?)",
+                    (ssid, date, minute, total),
+                )
+        self._dirty_days.clear()
+
+        for ssid, ssid_data in self.usage_data.items():
+            for app, data in ssid_data.get("app_usage", {}).items():
+                if not isinstance(data, dict):
+                    continue
+                entries = data.get("entries", [])
+                synced = self._synced.get((ssid, app), 0)
+                if synced < len(entries):
+                    self._conn.executemany(
+                        "INSERT INTO app_usage(ssid, app, ts, sent, recv) VALUES(?,?,?,?,?)",
+                        [
+                            (ssid, app, e.get("ts"), e.get("sent", 0), e.get("recv", 0))
+                            for e in entries[synced:]
+                            if isinstance(e, dict)
+                        ],
+                    )
+                    self._synced[(ssid, app)] = len(entries)
+
+        self._conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('_metadata', ?)",
+            (json.dumps(self._metadata),),
+        )
+        return True
+
     def save_limits(self) -> bool:
         """
-        Save limits data to file with file locking.
+        Save limits data to the database.
 
         Returns:
             bool: True if save was successful, False otherwise.
         """
         try:
-            with self._locked(self.limits_file, exclusive=True):
-                tmp_file = self.limits_file.with_suffix(".json.tmp")
-                with open(tmp_file, "w") as f:
-                    json.dump(self.limits_data, f, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_file, self.limits_file)
+            with self._write_transaction():
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('limits', ?)",
+                    (json.dumps(self.limits_data),),
+                )
             return True
-
-        except (PermissionError, OSError) as e:
+        except (sqlite3.Error, OSError) as e:
             print(f"Error saving limits: {e}")
             return False
+
+    def backup(self, destination: Path | None = None) -> Path:
+        """
+        Create a consistent snapshot of the database via SQLite's backup API.
+
+        Unlike a raw file copy, ``Connection.backup`` reads through the live
+        connection (WAL included), so the result is transactionally consistent
+        even while the daemon is mid-write.
+
+        Args:
+            destination: Target file path. Defaults to a timestamped
+                ``wifi_usage-YYYYMMDD-HHMMSS.bak`` next to the live database.
+
+        Returns:
+            Path: The backup file that was created.
+        """
+        if destination is None:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            destination = self.db_file.with_name(f"wifi_usage-{stamp}.bak")
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(destination)) as dest_conn:
+            self._conn.backup(dest_conn)
+        return destination
 
     def _load_alert_settings(self) -> None:
         """Load alert settings from metadata."""
@@ -344,6 +747,7 @@ class DataManager:
             }
         )
         self._dirty_config.add((ssid, "known_gateways"))
+        self._dirty_ssids.add(ssid)
         self.save_data()
 
     def remove_known_gateway(self, ssid: str, gateway_ip: str) -> bool:
@@ -355,6 +759,7 @@ class DataManager:
             if gw.get("ip") == gateway_ip:
                 gateways.pop(i)
                 self._dirty_config.add((ssid, "known_gateways"))
+                self._dirty_ssids.add(ssid)
                 self.save_data()
                 return True
         return False
@@ -395,6 +800,7 @@ class DataManager:
             }
         )
         self._dirty_config.add((ssid, "blocked_gateways"))
+        self._dirty_ssids.add(ssid)
         self.save_data()
 
     def remove_blocked_gateway(self, ssid: str, gateway_ip: str) -> bool:
@@ -406,6 +812,7 @@ class DataManager:
             if gw.get("ip") == gateway_ip:
                 gateways.pop(i)
                 self._dirty_config.add((ssid, "blocked_gateways"))
+                self._dirty_ssids.add(ssid)
                 self.save_data()
                 return True
         return False
@@ -429,6 +836,7 @@ class DataManager:
         if app_name in one_time:
             one_time.remove(app_name)
             self._dirty_config.add((ssid, "safe_apps_onetime"))
+            self._dirty_ssids.add(ssid)
             self.save_data()
 
     def mark_app_safe(self, ssid: str, app_name: str, always: bool = False) -> None:
@@ -446,11 +854,13 @@ class DataManager:
             if app_name not in safe_apps:
                 safe_apps.append(app_name)
             self._dirty_config.add((ssid, "safe_apps"))
+            self._dirty_ssids.add(ssid)
         else:
             safe_onetime = self.usage_data[ssid].setdefault("safe_apps_onetime", [])
             if app_name not in safe_onetime:
                 safe_onetime.append(app_name)
             self._dirty_config.add((ssid, "safe_apps_onetime"))
+            self._dirty_ssids.add(ssid)
         self.save_data()
 
     def is_kill_app(self, ssid: str, app_name: str) -> bool:
@@ -470,6 +880,7 @@ class DataManager:
         if app_name in one_time:
             one_time.remove(app_name)
             self._dirty_config.add((ssid, "kill_apps_onetime"))
+            self._dirty_ssids.add(ssid)
             self.save_data()
 
     def mark_app_kill(self, ssid: str, app_name: str, always: bool = False) -> None:
@@ -487,11 +898,13 @@ class DataManager:
             if app_name not in kill_apps:
                 kill_apps.append(app_name)
             self._dirty_config.add((ssid, "kill_apps"))
+            self._dirty_ssids.add(ssid)
         else:
             kill_onetime = self.usage_data[ssid].setdefault("kill_apps_onetime", [])
             if app_name not in kill_onetime:
                 kill_onetime.append(app_name)
             self._dirty_config.add((ssid, "kill_apps_onetime"))
+            self._dirty_ssids.add(ssid)
         self.save_data()
 
     def kill_app(self, app_name: str) -> int:
@@ -637,13 +1050,36 @@ class DataManager:
                 },
             }
         else:
-            # Ensure fields exist (for backward compatibility)
+            # Ensure fields exist (for backward compatibility). An SSID can be
+            # created in memory by a config edit (e.g. add_known_gateway) with
+            # no counters yet, so backfill the full default structure — updating
+            # it must never KeyError on total_rx/daily/accuracy_stats.
             ssid_data = self.usage_data[ssid]
             defaults: list[tuple[str, Any]] = [
+                ("total_rx", 0),
+                ("total_tx", 0),
+                ("first_seen", timestamp.isoformat()),
+                ("last_seen", timestamp.isoformat()),
+                ("connection_count", 1),
+                ("daily", {}),
+                ("sessions", []),
                 ("peak_rx_rate", 0),
                 ("peak_tx_rate", 0),
+                ("last_interface_rx", rx_bytes),
+                ("last_interface_tx", tx_bytes),
+                ("session_start_rx", rx_bytes),
+                ("session_start_tx", tx_bytes),
                 ("gateway_ip", None),
                 ("app_usage", {}),
+                (
+                    "accuracy_stats",
+                    {
+                        "total_measurements": 0,
+                        "successful_measurements": 0,
+                        "last_accuracy_check": timestamp.isoformat(),
+                        "accuracy_score": 1.0,
+                    },
+                ),
             ]
             for field, default in defaults:
                 if field not in ssid_data:
@@ -711,6 +1147,8 @@ class DataManager:
 
         # Get daily data and update it
         daily_data = ssid_data["daily"][today]
+        self._dirty_days.add((ssid, today))
+        self._dirty_ssids.add(ssid)
         daily_data["rx"] = daily_data.get("rx", 0) + rx_delta
         daily_data["tx"] = daily_data.get("tx", 0) + tx_delta
         daily_data["last_connection"] = timestamp.isoformat()
@@ -838,6 +1276,13 @@ class DataManager:
             scale_sent = real_tx_delta / est_sent
         return scale_sent, scale_recv
 
+    def _adjust_synced(self, key: tuple[str, str], old_len: int, new_len: int) -> None:
+        """Keep the persisted-entry watermark consistent after a head-trim."""
+        trimmed = old_len - new_len
+        if trimmed > 0:
+            synced = self._synced.get(key, 0)
+            self._synced[key] = max(0, synced - trimmed)
+
     def update_app_usage(
         self,
         ssid: str,
@@ -872,6 +1317,7 @@ class DataManager:
 
         ssid_data = self.usage_data[ssid]
         app_usage = ssid_data.setdefault("app_usage", {})
+        self._dirty_ssids.add(ssid)
 
         if app_name not in app_usage:
             app_usage[app_name] = {"entries": [], "pids": {}}
@@ -883,7 +1329,9 @@ class DataManager:
         cutoff_iso = cutoff.isoformat()
 
         # Remove entries older than cleanup threshold
+        old_len = len(entries)
         entries[:] = [e for e in entries if e.get("ts", "") > cutoff_iso]
+        self._adjust_synced((ssid, app_name), old_len, len(entries))
 
         # Track delta per PID
         pid_key = str(pid)
@@ -941,6 +1389,7 @@ class DataManager:
 
         ssid_data = self.usage_data[ssid]
         app_usage = ssid_data.setdefault("app_usage", {})
+        self._dirty_ssids.add(ssid)
         cutoff = timestamp - timedelta(days=Config.CLEANUP_DAYS)
         cutoff_iso = cutoff.isoformat()
 
@@ -952,7 +1401,9 @@ class DataManager:
             if name not in app_usage:
                 app_usage[name] = {"entries": [], "pids": {}}
             entries = app_usage[name]["entries"]
+            old_len = len(entries)
             entries[:] = [e for e in entries if e.get("ts", "") > cutoff_iso]
+            self._adjust_synced((ssid, name), old_len, len(entries))
             entries.append(
                 {
                     "ts": timestamp.isoformat(),
@@ -1016,6 +1467,9 @@ class DataManager:
         """
         Get app usage entries for any time range.
 
+        Queries the database directly so historical ranges don't require
+        loading every entry into memory.
+
         Args:
             ssid: The SSID name.
             app_name: Specific app name, or None for all apps.
@@ -1025,9 +1479,6 @@ class DataManager:
         Returns:
             Dict with app_name -> {entries, total_sent, total_recv, total}.
         """
-        if ssid not in self.usage_data:
-            return {}
-
         now = datetime.now()
         if start is None:
             start = now - timedelta(hours=24)
@@ -1037,25 +1488,33 @@ class DataManager:
         start_iso = start.isoformat()
         end_iso = end.isoformat()
 
-        app_usage = self.usage_data[ssid].get("app_usage", {})
-        result = {}
+        result: dict[str, Any] = {}
 
-        for name, data in app_usage.items():
-            if app_name and name != app_name:
-                continue
+        def _add(app: str, ts: str, sent: int, recv: int) -> None:
+            entry = result.setdefault(
+                app, {"entries": [], "total_sent": 0, "total_recv": 0, "total": 0}
+            )
+            entry["entries"].append({"ts": ts, "sent": sent, "recv": recv})
+            entry["total_sent"] += sent
+            entry["total_recv"] += recv
+            entry["total"] += sent + recv
 
-            entries = data.get("entries", [])
-            filtered = [e for e in entries if start_iso <= e.get("ts", "") <= end_iso]
-
-            total_sent = sum(e.get("sent", 0) for e in filtered)
-            total_recv = sum(e.get("recv", 0) for e in filtered)
-
-            result[name] = {
-                "entries": filtered,
-                "total_sent": total_sent,
-                "total_recv": total_recv,
-                "total": total_sent + total_recv,
-            }
+        if app_name:
+            rows = self._conn.execute(
+                "SELECT ts, sent, recv FROM app_usage WHERE ssid=? AND app=? AND ts BETWEEN ? AND ? "
+                "ORDER BY ts",
+                (ssid, app_name, start_iso, end_iso),
+            )
+            for ts, sent, recv in rows:
+                _add(app_name, ts, sent, recv)
+        else:
+            rows = self._conn.execute(
+                "SELECT app, ts, sent, recv FROM app_usage WHERE ssid=? AND ts BETWEEN ? AND ? "
+                "ORDER BY ts",
+                (ssid, start_iso, end_iso),
+            )
+            for app, ts, sent, recv in rows:
+                _add(app, ts, sent, recv)
 
         return result
 
@@ -1065,23 +1524,29 @@ class DataManager:
 
         Args:
             ssid: The SSID name.
-            range_str: One of "1h", "24h", "7d", "30d", "12m".
+            range_str: A --range value like "1h", "24h", "45m", "14d", "2w", "3M".
 
         Returns:
             List of (label, bytes_used) tuples.
         """
         now = datetime.now()
+        parsed = parse_range(range_str)
 
         if range_str == "1h":
             return self._get_minutely_graph(ssid, now, minutes=60)
-        elif range_str == "7d":
-            return self._get_daily_graph(ssid, now, days=7)
-        elif range_str == "30d":
-            return self._get_daily_graph(ssid, now, days=30)
-        elif range_str == "12m":
-            return self._get_monthly_graph(ssid, now, months=12)
-        else:
-            return self._get_hourly_graph(ssid, now, hours=24)
+        if parsed:
+            unit, count = parsed
+            if unit == "m":
+                return self._get_minutely_graph(ssid, now, minutes=count)
+            if unit == "h":
+                return self._get_hourly_graph(ssid, now, hours=count)
+            if unit == "d":
+                return self._get_daily_graph(ssid, now, days=count)
+            if unit == "w":
+                return self._get_daily_graph(ssid, now, days=count * 7)
+            if unit == "M":
+                return self._get_monthly_graph(ssid, now, months=count)
+        return self._get_hourly_graph(ssid, now, hours=24)
 
     def _get_minutely_graph(self, ssid: str, now: datetime, minutes: int = 60) -> list:
         """Per-minute usage for last N minutes."""
@@ -1182,13 +1647,16 @@ class DataManager:
         total_rx = total_tx = 0
 
         for ssid_name, ssid_data in self.usage_data.items():
+            # .get() defaults so a config-created SSID (no counters yet) can't KeyError
+            total_rx = ssid_data.get("total_rx", 0)
+            total_tx = ssid_data.get("total_tx", 0)
             summary[ssid_name] = {
-                "total_usage": ssid_data["total_rx"] + ssid_data["total_tx"],
-                "total_rx": ssid_data["total_rx"],
-                "total_tx": ssid_data["total_tx"],
-                "connection_count": ssid_data["connection_count"],
-                "first_seen": ssid_data["first_seen"],
-                "last_seen": ssid_data["last_seen"],
+                "total_usage": total_rx + total_tx,
+                "total_rx": total_rx,
+                "total_tx": total_tx,
+                "connection_count": ssid_data.get("connection_count", 1),
+                "first_seen": ssid_data.get("first_seen"),
+                "last_seen": ssid_data.get("last_seen"),
             }
             total_rx += ssid_data["total_rx"]
             total_tx += ssid_data["total_tx"]
@@ -1226,7 +1694,19 @@ class DataManager:
 
                 for date in dates_to_remove:
                     del ssid_data["daily"][date]
+                    self._conn.execute("DELETE FROM daily WHERE ssid=? AND date=?", (_ssid, date))
+                    self._conn.execute("DELETE FROM hourly WHERE ssid=? AND date=?", (_ssid, date))
+                    self._conn.execute(
+                        "DELETE FROM minutely WHERE ssid=? AND date=?", (_ssid, date)
+                    )
+                    self._dirty_days.discard((_ssid, date))
                     removed_count += 1
+
+        # Purge app-usage rows older than the retention window from the DB.
+        self._conn.execute(
+            "DELETE FROM app_usage WHERE ts < ?",
+            (cutoff_date.strftime("%Y-%m-%dT00:00:00"),),
+        )
 
         # Update last cleanup timestamp
         if not hasattr(self, "_metadata"):
@@ -1263,7 +1743,7 @@ class DataManager:
                 print(
                     f"🧹 Auto-cleanup: Removed {removed_count} old daily records (>{Config.CLEANUP_DAYS} days)"
                 )
-                self.save_data()  # Save after cleanup
+            self.save_data()  # Persist last_cleanup so cleanup runs at most daily
 
     def update_limit_status(self, ssid: str, key: str, value: Any) -> None:
         """

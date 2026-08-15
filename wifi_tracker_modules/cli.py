@@ -25,7 +25,7 @@ try:
     from .alert_manager import AlertManager
     from .app_manager import AppManager
     from .config import Config
-    from .data_manager import DataManager
+    from .data_manager import DataManager, parse_range
     from .display_manager import RICH_AVAILABLE, DisplayManager
     from .network_monitor import NetworkMonitor
     from .notification_manager import Urgency, notifier
@@ -36,7 +36,7 @@ except ImportError as e:
         from wifi_tracker_modules.alert_manager import AlertManager
         from wifi_tracker_modules.app_manager import AppManager
         from wifi_tracker_modules.config import Config
-        from wifi_tracker_modules.data_manager import DataManager
+        from wifi_tracker_modules.data_manager import DataManager, parse_range
         from wifi_tracker_modules.display_manager import RICH_AVAILABLE, DisplayManager
         from wifi_tracker_modules.network_monitor import NetworkMonitor
         from wifi_tracker_modules.notification_manager import Urgency, notifier
@@ -200,7 +200,7 @@ class WiFiTracker:
             return
 
         print(f"📡 Monitoring interface: {self.interface}")
-        print(f"📊 Data will be saved to: {self.data_manager.data_file}")
+        print(f"📊 Data will be saved to: {self.data_manager.db_file}")
 
         # Notify start
         notifier.send_notification("WiFi Tracker", "Daemon started in background", Urgency.LOW)
@@ -852,12 +852,20 @@ class WiFiTracker:
     def cleanup_data(self, days: int = 30) -> dict:
         """Clean up old data"""
         removed_count = self.data_manager.cleanup_old_data(days)
+        self.data_manager.save_data()  # Persist the last_cleanup timestamp
         if removed_count > 0:
-            self.data_manager.save_data()
             print(f"✅ Cleaned up {removed_count} old daily records (older than {days} days)")
         else:
             print(f"ℹ️ No old data to clean up (older than {days} days)")
         return {"ok": True, "removed_records": removed_count, "days": days}
+
+    @json_flag
+    def backup_mode(self) -> dict:
+        """Create a timestamped backup of the usage database."""
+        backup_path = self.data_manager.backup()
+        size = backup_path.stat().st_size
+        print(f"✅ Backup created: {backup_path} ({self.display_manager.format_bytes(size)})")
+        return {"ok": True, "backup_path": str(backup_path), "size_bytes": size}
 
     @json_flag
     def install_service(self) -> dict:
@@ -1024,10 +1032,10 @@ class WiFiTracker:
         """Compute (rx, tx) bytes for a window plus a range label and the elapsed
         seconds used to derive mean rates.
 
-        Supports the same ranges as --range: 1h (today's minute buckets), 24h
-        (today, the default), and 7d/30d/12m (daily records). Previously the
-        range argument was accepted but ignored and today's usage was always
-        reported.
+        Supports arbitrary --range durations: Nm (minutes), Nh (minutely buckets
+        for N<24, daily records for N>=24), Nd, Nw, and NM (months, daily
+        records). 1h uses today's minute buckets, and 24h (the default) reports
+        today's usage.
         """
         daily = ssid_data.get("daily", {})
         if range_str == "1h":
@@ -1043,7 +1051,28 @@ class WiFiTracker:
             elapsed = max(1.0, (now - midnight).total_seconds())
             return today_data.get("rx", 0), today_data.get("tx", 0), "Today", elapsed
 
-        days = {"7d": 7, "30d": 30, "12m": 365}.get(range_str, 1)
+        parsed = parse_range(range_str)
+        if not parsed:
+            days = 1
+        else:
+            unit, count = parsed
+            if unit == "m":
+                if count < 1440:
+                    rx, tx, _ = self._minutely_window(daily, now, count)
+                    return rx, tx, range_str, float(count * 60)
+                days = (count + 1439) // 1440
+            elif unit == "h":
+                if count < 24:
+                    rx, tx, elapsed = self._minutely_window(daily, now, count * 60)
+                    return rx, tx, range_str, float(count * 3600)
+                days = (count + 23) // 24
+            elif unit == "w":
+                days = count * 7
+            elif unit == "M":
+                days = count * 30
+            else:
+                days = count
+
         start = (now - timedelta(days=days)).strftime("%Y-%m-%d")
         rx = tx = 0
         for date, day_data in daily.items():
@@ -1051,6 +1080,21 @@ class WiFiTracker:
                 rx += day_data.get("rx", 0)
                 tx += day_data.get("tx", 0)
         return rx, tx, range_str, float(days * 86400)
+
+    def _minutely_window(
+        self, daily: dict, now: datetime, minutes: int
+    ) -> tuple[int, int, float]:
+        """Sum minutely buckets over the last N minutes, split evenly rx/tx."""
+        rx = tx = 0
+        ts = now - timedelta(minutes=minutes)
+        while ts <= now:
+            day_key = ts.strftime("%Y-%m-%d")
+            minute_key = ts.strftime("%H:%M")
+            val = daily.get(day_key, {}).get("minutely", {}).get(minute_key, 0)
+            rx += val // 2
+            tx += val - val // 2
+            ts += timedelta(minutes=1)
+        return rx, tx, float(minutes * 60)
 
     @json_flag
     def graph_mode(self, ssid: str | None = None, range_str: str = "24h") -> dict:
@@ -1269,6 +1313,19 @@ class WiFiTracker:
         self.process_manager._log_info(message)
 
 
+def _range_type(value: str) -> str:
+    """Validate a --range value: Nm minutes, Nh hours, Nd days, Nw weeks, NM months."""
+    parsed = parse_range(value)
+    if parsed is None:
+        if value not in ("", "today"):
+            raise argparse.ArgumentTypeError(
+                f"invalid range: '{value}' (use N m/h/d/w/M, e.g. 45m, 14h, 7d, 2w, 3M)"
+            )
+    elif parsed[1] < 1:
+        raise argparse.ArgumentTypeError(f"invalid range: '{value}' (count must be >= 1)")
+    return value
+
+
 def main():
     """Main entry point"""
     # Check for --complete early (before any parsing)
@@ -1313,23 +1370,25 @@ def main():
   MANAGEMENT
     stop                Stop the daemon
     cleanup             Clean old data
+    backup              Backup database to a timestamped .bak file
     install-service     Install systemd service
     remove-service      Remove systemd service
 
   RANGE (for graph, status, today)
-    --range 1h          Last hour (per minute)
-    --range 24h         Last 24 hours (per hour) [default]
-    --range 7d          Last 7 days
-    --range 30d         Last 30 days
-    --range 12m         Last 12 months
+    --range Nm          Last N minutes (e.g. 45m)
+    --range Nh          Last N hours (e.g. 1h, 14h, 24h)
+    --range Nd          Last N days (e.g. 7d, 14d, 30d)
+    --range Nw          Last N weeks (e.g. 2w)
+    --range NM          Last N months (e.g. 3M, 12M)
 
   EXAMPLES
     wifi-tracker daemon                         Start monitoring
     wifi-tracker limit HomeWiFi 5GB monthly     Set 5GB monthly cap
     wifi-tracker alert 2GB 1h                   Alert on 2GB/hour
     wifi-tracker graph --range 1h               Last hour per minute
-    wifi-tracker graph --range 7d               Last 7 days
-    wifi-tracker status --range 30d             Last 30 days stats
+    wifi-tracker graph --range 14d              Last 14 days
+    wifi-tracker status --range 2w              Last 2 weeks stats
+    wifi-tracker today --range 30m           Last 30 minutes
     wifi-tracker trust-gateway HomeWiFi 10.0.0.1 Trust your router
     wifi-tracker mark-safe HomeWiFi firefox --always  Always allow firefox
     wifi-tracker top-apps uv                    Show uv's command usage (uv add, uv sync…)
@@ -1362,8 +1421,8 @@ def main():
         "--range",
         dest="range_str",
         default="24h",
-        choices=["1h", "24h", "7d", "30d", "12m"],
-        help="Time range (default: 24h)",
+        type=_range_type,
+        help="Time range (default: 24h), e.g. 45m, 1h, 14h, 7d, 2w, 3M",
     )
 
     today_p = subparsers.add_parser("today", aliases=["t"], help="Quick one-line status")
@@ -1371,8 +1430,8 @@ def main():
         "--range",
         dest="range_str",
         default="24h",
-        choices=["1h", "24h", "7d", "30d", "12m"],
-        help="Time range (default: 24h)",
+        type=_range_type,
+        help="Time range (default: 24h), e.g. 45m, 1h, 14h, 7d, 2w, 3M",
     )
 
     graph_p = subparsers.add_parser("graph", aliases=["g"], help="ASCII usage graph")
@@ -1381,8 +1440,8 @@ def main():
         "--range",
         dest="range_str",
         default="24h",
-        choices=["1h", "24h", "7d", "30d", "12m"],
-        help="Time range (default: 24h)",
+        type=_range_type,
+        help="Time range (default: 24h), e.g. 45m, 1h, 14h, 7d, 2w, 3M",
     )
 
     top_apps_p = subparsers.add_parser("top-apps", help="Show apps using the network")
@@ -1468,6 +1527,8 @@ def main():
         "days", nargs="?", type=int, default=90, help="Days to keep (default: 90)"
     )
 
+    subparsers.add_parser("backup", help="Backup database to a timestamped .bak file")
+
     subparsers.add_parser("install-service", help="Install systemd service")
     subparsers.add_parser("remove-service", help="Remove systemd service")
 
@@ -1528,13 +1589,26 @@ def main():
                 custom_end_date = datetime.now()
             if not custom_start_date and not custom_end_date:
                 range_str = getattr(args, "range_str", "24h")
-                if range_str == "1h":
+                parsed = parse_range(range_str)
+                if range_str == "1h" or (parsed and parsed == ("h", 1)):
                     custom_start_date = datetime.now() - timedelta(hours=1)
                     custom_end_date = datetime.now()
-                else:
-                    range_days = {"24h": 1, "7d": 7, "30d": 30, "12m": 365}
-                    days = range_days.get(range_str, 1)
+                elif parsed:
+                    unit, count = parsed
+                    if unit == "m":
+                        days = count / 1440
+                    elif unit == "h":
+                        days = count / 24
+                    elif unit == "w":
+                        days = count * 7
+                    elif unit == "M":
+                        days = count * 30
+                    else:
+                        days = count
                     custom_start_date = datetime.now() - timedelta(days=days)
+                    custom_end_date = datetime.now()
+                else:
+                    custom_start_date = datetime.now() - timedelta(days=1)
                     custom_end_date = datetime.now()
             if args.all:
                 tracker.status_all_mode(custom_start_date, custom_end_date)
@@ -1554,6 +1628,8 @@ def main():
             tracker.set_usage_from(args.ssid, args.date)
         elif command == "cleanup":
             tracker.cleanup_data(args.days)
+        elif command == "backup":
+            tracker.backup_mode()
         elif command == "alert":
             tracker.alert_mode(args.args)
         elif command == "install-service":
@@ -1616,6 +1692,7 @@ _ALL_COMMANDS = [
     "kill-list",
     "stop",
     "cleanup",
+    "backup",
     "install-service",
     "remove-service",
     "perapp",
@@ -1817,14 +1894,14 @@ def _complete_perapp_app_name(ctx: _CompletionContext) -> bool:
     return True
 
 
-@_completer("stop", "install-service", "remove-service", "networks")
+@_completer("stop", "install-service", "remove-service", "networks", "backup")
 def _complete_no_arg(ctx: _CompletionContext) -> bool:
     return ctx.argc == 1
 
 
 def _complete_flag_values(ctx: _CompletionContext) -> bool:
     if ctx.prev == "--range":
-        for hint in ["1h", "24h", "7d", "30d", "12m"]:
+        for hint in ["30m", "1h", "14h", "24h", "7d", "14d", "2w", "3M", "12M"]:
             if hint.startswith(ctx.cur):
                 ctx.suggestions.append(hint)
         return True

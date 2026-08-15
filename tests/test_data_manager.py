@@ -78,6 +78,25 @@ class TestDataManager(unittest.TestCase):
         self.data_manager.update_usage(ssid, 200, 200)
         self.assertEqual(self.data_manager.usage_data[ssid]["total_rx"], 1100)
 
+    def test_update_usage_after_config_only_ssid(self):
+        """An SSID created by a config edit (no counters yet) survives update_usage.
+
+        Regression: add_known_gateway creates usage_data[ssid] = {"known_gateways": ...}
+        with no counters, and update_usage used to KeyError on total_rx.
+        """
+        ssid = "ConfigFirst"
+        self.data_manager.add_known_gateway(ssid, "192.168.1.1")
+
+        # First update establishes the baseline (0 delta), second records usage.
+        self.data_manager.update_usage(ssid, 1000, 1000)
+        self.data_manager.update_usage(ssid, 2000, 2000)
+
+        self.assertEqual(self.data_manager.usage_data[ssid]["total_rx"], 1000)
+        self.assertEqual(self.data_manager.usage_data[ssid]["total_tx"], 1000)
+        self.assertEqual(self.data_manager.usage_data[ssid]["known_gateways"][0]["ip"], "192.168.1.1")
+        today = self.data_manager.usage_data[ssid]["daily"].popitem()[1]
+        self.assertEqual(today["rx"], 1000)
+
     def test_set_and_get_limit(self):
         """Test setting and retrieving limits"""
         ssid = "LimitedWiFi"
@@ -130,6 +149,46 @@ class TestDataManager(unittest.TestCase):
         result = self.data_manager.get_usage_for_graph(ssid, "7d")
         self.assertIsInstance(result, list)
         self.assertGreater(len(result), 0)
+
+    def test_get_usage_for_graph_14d(self):
+        """Test arbitrary daily graph data"""
+        ssid = "FortnightWiFi"
+        self.data_manager.update_usage(ssid, 1000, 1000)
+        result = self.data_manager.get_usage_for_graph(ssid, "14d")
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 15)
+
+    def test_get_usage_for_graph_2w(self):
+        """Test arbitrary weekly graph data"""
+        ssid = "WeeklyWiFi"
+        self.data_manager.update_usage(ssid, 1000, 1000)
+        result = self.data_manager.get_usage_for_graph(ssid, "2w")
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 15)
+
+    def test_get_usage_for_graph_14h(self):
+        """Test arbitrary hourly graph data"""
+        ssid = "HourlyWiFi"
+        self.data_manager.update_usage(ssid, 1000, 1000)
+        result = self.data_manager.get_usage_for_graph(ssid, "14h")
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 15)
+
+    def test_get_usage_for_graph_30m(self):
+        """Test arbitrary minute graph data"""
+        ssid = "MinuteWiFi"
+        self.data_manager.update_usage(ssid, 1000, 1000)
+        result = self.data_manager.get_usage_for_graph(ssid, "30m")
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 31)
+
+    def test_get_usage_for_graph_3M(self):
+        """Test arbitrary monthly graph data"""
+        ssid = "MonthWiFi"
+        self.data_manager.update_usage(ssid, 1000, 1000)
+        result = self.data_manager.get_usage_for_graph(ssid, "3M")
+        self.assertIsInstance(result, list)
+        self.assertEqual(len(result), 4)
 
     def test_get_usage_for_graph_unknown_ssid(self):
         """Test graph for unknown SSID returns zeros"""
@@ -391,12 +450,68 @@ class TestDataIntegrity(unittest.TestCase):
         check = DataManager(str(self.data_file), str(self.limits_file))
         self.assertEqual(check.get_alert_settings()["threshold_bytes"], 1024**3)
 
-    def test_lock_file_created_and_shared(self):
+    def test_database_file_created(self):
         dm = DataManager(str(self.data_file), str(self.limits_file))
         dm.update_usage("Home", 1000, 1000)
         dm.save_data()
-        self.assertTrue((Path(self.data_file).with_name(self.data_file.name + ".lock")).exists())
+        self.assertTrue(Path(self.data_file).with_suffix(".db").exists())
         DataManager(str(self.data_file), str(self.limits_file)).load_data()
+
+    def test_migration_preserves_limits_when_usage_empty(self):
+        """Empty usage JSON must still import limits into the database."""
+        # Simulate a user whose usage file is an empty placeholder but limits exist.
+        with open(self.limits_file, "w") as f:
+            json.dump({"Home": {"limit": 5 * 1024**3, "interval": "monthly"}}, f)
+
+        dm = DataManager(str(self.data_file), str(self.limits_file))
+
+        self.assertEqual(dm.limits_data["Home"]["limit"], 5 * 1024**3)
+        # Reopening from the DB still sees the limits.
+        check = DataManager(str(self.data_file), str(self.limits_file))
+        self.assertEqual(check.limits_data["Home"]["limit"], 5 * 1024**3)
+
+    def test_migration_preserves_metadata_only_json(self):
+        """A JSON containing only _metadata (e.g. alert settings) still migrates it."""
+        with open(self.data_file, "w") as f:
+            json.dump({"_metadata": {"alert_settings": {"threshold_bytes": 1024**3}}}, f)
+
+        dm = DataManager(str(self.data_file), str(self.limits_file))
+
+        self.assertEqual(dm.get_alert_settings()["threshold_bytes"], 1024**3)
+        # Reopening from the DB still sees the alert settings.
+        check = DataManager(str(self.data_file), str(self.limits_file))
+        self.assertEqual(check.get_alert_settings()["threshold_bytes"], 1024**3)
+
+    def test_daemon_alert_settings_refresh_after_cli_edit(self):
+        """The running daemon's runtime copy refreshes from the merged metadata."""
+        daemon = DataManager(str(self.data_file), str(self.limits_file))
+        cli = DataManager(str(self.data_file), str(self.limits_file))
+        cli.set_alert_settings(threshold_bytes=1024**3)
+
+        daemon.save_data()
+
+        # The daemon object itself now reflects the CLI's change without restart.
+        self.assertEqual(daemon.get_alert_settings()["threshold_bytes"], 1024**3)
+
+    def test_cli_save_does_not_clobber_daemon_counters(self):
+        """A CLI that only edits one SSID must not overwrite other SSIDs' fresher data."""
+        daemon = DataManager(str(self.data_file), str(self.limits_file))
+        daemon.update_usage("Home", 1000, 1000)
+        daemon.update_usage("Home", 2000, 2000)  # Home total_rx == 1000
+        daemon.save_data()
+
+        # CLI loads before the daemon's next delta, then edits an unrelated SSID.
+        cli = DataManager(str(self.data_file), str(self.limits_file))
+        daemon.update_usage("Home", 3000, 3000)  # daemon memory now 2000, disk still 1000
+        cli.add_known_gateway("Cafe", "192.168.10.1")
+
+        daemon.save_data()
+        check = DataManager(str(self.data_file), str(self.limits_file))
+        # CLI's save must not have rolled Home back to 1000.
+        self.assertEqual(check.usage_data["Home"]["total_rx"], 2000)
+        self.assertIn(
+            "192.168.10.1", [g["ip"] for g in check.get_known_gateways("Cafe")]
+        )
 
 
 if __name__ == "__main__":

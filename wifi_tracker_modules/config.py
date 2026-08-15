@@ -11,11 +11,12 @@ class Config:
     """Central configuration for file paths and settings"""
 
     APP_NAME = "wifi-tracker"
-    SAVE_INTERVAL = 0.5
+    SAVE_INTERVAL = 5.0
     CLEANUP_DAYS = 90
     MINUTELY_MAX_ENTRIES = 120
     NEW_APP_THRESHOLD = 5
     NEW_APP_CHECK_INTERVAL = 30.0
+    APP_LOAD_DAYS = 7
 
     @staticmethod
     def get_data_dir() -> Path:
@@ -60,12 +61,12 @@ class Config:
 
     @classmethod
     def get_data_file(cls) -> Path:
-        """Path to the main usage data JSON file"""
+        """Legacy JSON usage-data path (migration source; live store is the derived .db)"""
         return cls.get_data_dir() / "wifi_usage.json"
 
     @classmethod
     def get_limits_file(cls) -> Path:
-        """Path to the limits data JSON file"""
+        """Legacy JSON limits path (migration source; live store is the derived .db)"""
         return cls.get_data_dir() / "wifi_limits.json"
 
     @classmethod

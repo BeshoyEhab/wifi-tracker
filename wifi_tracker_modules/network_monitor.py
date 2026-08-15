@@ -13,11 +13,33 @@ from typing import Any
 class NetworkMonitor:
     """Monitors network interfaces and collects usage statistics"""
 
+    # SSID, signal, and gateway lookups spawn subprocesses (iwgetid/iwconfig/
+    # ping) and are far too expensive to run every tick. They change rarely, so
+    # they are refreshed at most this often.
+    SLOW_REFRESH_INTERVAL = 5.0
+
     def __init__(self, interface: str | None = None, interval: float = 0.5):
         self.interface = interface or self.detect_wireless_interface()
         self.interval = interval
         self.last_measurement: dict[str, Any] | None = None
         self.start_time = time.time()
+        self._slow_cache: dict[str, Any] = {
+            "expires": 0.0,
+            "ssid": None,
+            "signal_quality": self._empty_signal_quality(),
+            "gateway_ip": None,
+            "gateway_mac": None,
+            "vendor": None,
+        }
+
+    @staticmethod
+    def _empty_signal_quality() -> dict[str, int]:
+        return {
+            "signal_level": 0,
+            "signal_quality": 0,
+            "link_quality": 0,
+            "noise_level": 0,
+        }
 
     def detect_wireless_interface(self) -> str:
         """Auto-detect the active wireless interface"""
@@ -210,34 +232,55 @@ class NetworkMonitor:
         """
         Get complete network measurement including stats, SSID, and rates.
 
+        Interface stats are read every call (cheap /proc read) so rates stay
+        accurate. SSID, signal quality, and gateway details are cached and
+        refreshed at most every SLOW_REFRESH_INTERVAL seconds since they rely
+        on subprocess calls.
+
         Returns:
             Optional[Dict[str, Any]]: Dictionary with measurement data or None if failed.
         """
-        current_ssid = self.get_current_ssid()
         current_stats = self.get_interface_stats()
 
         if not current_stats:
             return None
 
         rx_rate, tx_rate = self.calculate_rates(current_stats)
-        quality_info = self.get_signal_quality()
-        gateway_ip = self.get_gateway_ip()
-        gateway_mac = self.get_gateway_mac(gateway_ip)
-        vendor = self.get_vendor_from_mac(gateway_mac)
 
+        now = time.time()
+        if now >= self._slow_cache["expires"]:
+            self._refresh_slow_cache(now)
+
+        cache = self._slow_cache
         return {
-            "ssid": current_ssid,
+            "ssid": cache["ssid"],
             "timestamp": datetime.now(),
             "rx_bytes": current_stats["rx_bytes"],
             "tx_bytes": current_stats["tx_bytes"],
             "rx_rate": rx_rate,
             "tx_rate": tx_rate,
-            "signal_quality": quality_info,
+            "signal_quality": cache["signal_quality"],
             "interface": self.interface,
-            "gateway_ip": gateway_ip,
-            "gateway_mac": gateway_mac,
-            "vendor": vendor,
+            "gateway_ip": cache["gateway_ip"],
+            "gateway_mac": cache["gateway_mac"],
+            "vendor": cache["vendor"],
         }
+
+    def _refresh_slow_cache(self, now: float) -> None:
+        """Re-query SSID/signal/gateway (subprocess-heavy) and cache the results."""
+        ssid = self.get_current_ssid()
+        gateway_ip = self.get_gateway_ip()
+        gateway_mac = self.get_gateway_mac(gateway_ip)
+        self._slow_cache.update(
+            {
+                "expires": now + self.SLOW_REFRESH_INTERVAL,
+                "ssid": ssid,
+                "signal_quality": self.get_signal_quality(),
+                "gateway_ip": gateway_ip,
+                "gateway_mac": gateway_mac,
+                "vendor": self.get_vendor_from_mac(gateway_mac),
+            }
+        )
 
     def get_gateway_ip(self) -> str | None:
         """Get the default gateway IP address for the current interface."""

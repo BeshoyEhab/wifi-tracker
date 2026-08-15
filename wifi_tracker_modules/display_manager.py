@@ -9,6 +9,8 @@ import subprocess
 from datetime import datetime, timedelta
 from typing import Any
 
+from .data_manager import parse_range
+
 try:
     from rich.align import Align
     from rich.box import ROUNDED
@@ -626,11 +628,30 @@ class DisplayManager:
             "24h": "last 24h (per hour)",
             "7d": "last 7 days",
             "30d": "last 30 days",
-            "12m": "last 12 months",
+            "12M": "last 12 months",
         }
         range_desc = range_names.get(range_label, range_label)
-
         col_label = "Time" if range_label in ("1h", "24h") else "Date"
+
+        parsed = parse_range(range_label)
+        if parsed:
+            unit, count = parsed
+            plural = "" if count == 1 else "s"
+            if unit == "m":
+                range_desc = f"last {count} minute{plural} (per minute)"
+                col_label = "Time"
+            elif unit == "h":
+                range_desc = f"last {count}h (per hour)"
+                col_label = "Time"
+            elif unit == "d":
+                range_desc = f"last {count} day{plural}"
+                col_label = "Date"
+            elif unit == "w":
+                range_desc = f"last {count} week{plural}"
+                col_label = "Date"
+            elif unit == "M":
+                range_desc = f"last {count} month{plural}"
+                col_label = "Date"
         lines = [f"\n  Usage graph for {ssid} ({range_desc}):"]
         lines.append(f"  {col_label:<10} {'Used':<10} Graph")
         lines.append(f"  {'─' * 10} {'─' * 10} {'─' * width}")

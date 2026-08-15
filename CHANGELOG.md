@@ -4,6 +4,53 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- `--range` now accepts arbitrary durations (`Nm` minutes, `Nh` hours, `Nd`
+  days, `Nw` weeks, `NM` months), so values like `30m`, `14h`, `14d`, `2w`,
+  and `3M` work for `status`, `today`, and `graph` instead of the fixed
+  `{1h,24h,7d,30d,12m}` set. Follows the standard lowercase-`m`-for-minutes /
+  uppercase-`M`-for-months convention (so months are now written `3M`, not
+  `3m`). Invalid values and zero counts are rejected with a clear error.
+
+## [0.2.0] - 2026-08-12
+
+### Added
+- `wifi-tracker backup` command: creates a timestamped `wifi_usage-<timestamp>.bak`
+  snapshot of the SQLite database using the stdlib `sqlite3` backup API, so the
+  copy is transactionally consistent even while the daemon is writing.
+- Migration now imports limits and alert-settings metadata even when the usage
+  JSON is empty, so no user configuration is lost during the JSON → SQLite
+  transition.
+- Tests for the SQLite migration edge cases, daemon/CLI save concurrency, the
+  `backup` command, and usage updates on config-created SSIDs.
+
+### Changed
+- Storage migrated from a large `wifi_usage.json` to a SQLite database
+  (`wifi_usage.db`, stdlib `sqlite3`, WAL mode). Writes are incremental — only
+  mutated daily/hourly/minutely buckets, changed per-SSID state, and new per-app
+  entries are persisted each save, so save cost stays constant as history grows
+  and short-lived CLI processes can't roll back the daemon's counters. Legacy
+  `wifi_usage.json`/`wifi_limits.json` are imported once on first run (even when
+  the usage file is empty but limits exist) and archived as `.migrated`.
+- Daemon save interval raised from 0.5s to 5s, and SSID/signal/gateway lookups
+  that spawn subprocesses are cached and refreshed every 5 seconds, keeping the
+  daemon near-idle.
+
+### Fixed
+- Daemon crash (`KeyError: 'total_rx'`) when a config-created SSID (e.g. one
+  added via `gateway trust`) received usage updates before any measurement
+  existed. `update_usage()` now backfills the full default structure, and
+  `get_usage_summary()` uses safe defaults for partial SSIDs.
+- Stale alert settings in the running daemon: CLI `alert` changes are now merged
+  into the daemon's runtime state instead of requiring a restart.
+- Counter clobbering: a short-lived CLI save could roll back the daemon's fresher
+  counters for other SSIDs. State blobs are now written only for SSIDs that were
+  actually mutated (`_dirty_ssids`).
+- Automatic cleanup ran every daemon tick because `last_cleanup` was only
+  persisted when records were removed; it now saves even when nothing is cleaned.
+
 ## [0.1.3] - 2026-07-31
 
 ### Added

@@ -17,14 +17,14 @@ Monitor WiFi usage with live rates, data caps, per-app tracking, rogue gateway d
 - **High-usage alerts** — configurable threshold + time window (e.g. 2 GB in 1 hour)
 - **Accurate per-app tracking** — root conntrack collector (`perapp`) reads `/proc/net/nf_conntrack` for precise per-process traffic; `/proc/pid/io` fallback is scaled to the real interface delta so browser estimates never overcount
 - **Rogue gateway detection** — MITM protection: detects unknown gateways, prompts to trust/block, OUI vendor lookup
-- **Historical graphs** — ASCII bar charts at 1h/24h/7d/30d/12m granularity
+- **Historical graphs** — ASCII bar charts at 1h/24h/7d/30d/12M granularity
 - **One-line status** — `today` shows today's consumption (midnight→now) with mean rate and daily limit %
 - **Desktop notifications** — `notify-send`, `notify-send.sh` (interactive buttons), or `zenity` dialogs
 - **Shell completions** — bash, zsh, fish (commands, flags, SSIDs, app names)
 - **JSON output** — `--json` flag on `today` and `status` for scripting
 - **Systemd integration** — one-command install/remove as a user service
 - **XDG compliant** — respects `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`
-- **Auto-cleanup** — old data purged after 90 days (configurable), with backup on save
+- **Auto-cleanup** — old data purged after 90 days (configurable); incremental SQLite writes keep save cost constant as history grows
 
 ## Installation
 
@@ -108,15 +108,17 @@ Global options:
 | `watch` | `w` | Live Rich TUI dashboard (rates, session, limits, graphing) |
 | `status` | `s` | Usage statistics table with limit percentage per SSID |
 | `today` | `t` | Quick one-line status: today's use (midnight→now), mean rate, daily limit %, top app |
-| `graph` | `g` | ASCII bar graph for any SSID at 1h (per-minute), 24h, 7d, 30d, or 12m |
+| `graph` | `g` | ASCII bar graph for any SSID at `1h` (per-minute), `24h`, or arbitrary `Nm`/`Nh`/`Nd`/`Nw`/`NM` |
 | `top-apps` | — | Bandwidth ranking of running processes (PID, user, bytes, connections) |
 | `networks` | — | List all known SSIDs with gateway IP, total usage, last seen |
 
-**`status` flags:** `--all`, `--from-date YYYY-MM-DD`, `--to-date YYYY-MM-DD`, `--range {1h,24h,7d,30d,12m}`
+**`--range`** accepts arbitrary durations: `Nm` (minutes), `Nh` (hours), `Nd` (days), `Nw` (weeks), `NM` (months — note uppercase for months) — e.g. `30m`, `14h`, `14d`, `2w`, `3M`.
 
-**`graph` flags:** `--range {1h,24h,7d,30d,12m}`, optional `SSID` argument
+**`status` flags:** `--all`, `--from-date YYYY-MM-DD`, `--to-date YYYY-MM-DD`, `--range` (e.g. `--range 14d`)
 
-**`today` flags:** `--range` (accepted but ignored — `today` always reads midnight→now)
+**`graph` flags:** `--range` (e.g. `14d`, `2w`), optional `SSID` argument
+
+**`today` flags:** `--range` (arbitrary `Nm`/`Nh`/`Nd`/`Nw`/`NM`; `today` reports the window's usage)
 
 #### Aliases
 
@@ -159,6 +161,7 @@ graph  → g
 |---------|-------------|
 | `stop` | Gracefully stop the daemon (SIGTERM + force-kill stragglers) |
 | `cleanup [DAYS]` | Purge daily records older than N days (default: 90) |
+| `backup` | Create a timestamped SQLite backup (`wifi_usage-*.bak`) via the sqlite3 backup API |
 | `install-service` | Install user systemd unit (`~/.config/systemd/user/wifi-tracker.service`) |
 | `remove-service` | Stop, disable, and remove the systemd unit |
 | `perapp install [--interface IFACE]` | Install root conntrack collector systemd service (auto-elevates via sudo) |
@@ -194,18 +197,15 @@ wifi_tracker_modules/
 - `get_log_file()` → `~/.cache/wifi-tracker/daemon.log`
 - `get_error_log_file()` → `~/.cache/wifi-tracker/error.log`
 
-Constants: `SAVE_INTERVAL=0.5`, `CLEANUP_DAYS=90`, `MINUTELY_MAX_ENTRIES=120`, `NEW_APP_THRESHOLD=5`.
+Constants: `SAVE_INTERVAL=5`, `CLEANUP_DAYS=90`, `MINUTELY_MAX_ENTRIES=120`, `NEW_APP_THRESHOLD=5`, `APP_LOAD_DAYS=7`.
 
-**`data_manager.py`** — `DataManager` handles all JSON persistence with `fcntl` file locking:
-- Usage data: per-SSID tracking of `total_rx/tx`, `daily` dict (keyed by `YYYY-MM-DD`), `hourly`, `minutely`, sessions, peaks
-- Per-app tracking: rollup entries per PID with delta accumulation and cutoff cleanup
-- `compute_app_scale_factors()` — scales per-app estimates so their sum never exceeds the real interface delta (prevents `/proc/pid/io` overcounting)
-- `record_app_deltas()` — stores deltas sourced from the accurate root conntrack collector
-- Limits: load/save/update with notification flags (`notified_80`, `notified_100`)
-- Gateway lists: `known_gateways`, `blocked_gateways` with IP/MAC/vendor/timestamp
-- App lists: `safe_apps`, `safe_apps_onetime`, `kill_apps`, `kill_apps_onetime`
-- Migration: auto-migrates from legacy `~/.cache/wifi_usage.json`
-- Backup: copies to `.json.bak` before each save
+**`data_manager.py`** — `DataManager` persistence backed by SQLite (stdlib `sqlite3`, WAL mode):
+- Incremental writes: only per-SSID state blobs that actually changed, buckets mutated since the last save, and new app-usage entries are written — history is never rewritten, so save cost stays constant as data grows. A short-lived CLI process only writes SSIDs it edited, so it can never roll back the daemon's fresher counters
+- Historical app-usage ranges are queried straight from the DB (`get_app_usage_range()`), and only a rolling window (`APP_LOAD_DAYS`) is held in memory
+- Cross-process merge: CLI edits to gateways/app lists/alert settings are merged into the daemon's save so no process's edits vanish
+- One-time migration imports legacy `wifi_usage.json`/`wifi_limits.json` into `wifi_usage.db` and archives them as `.migrated`
+- Per-SSID tracking of `total_rx/tx`, `daily` dict (keyed by `YYYY-MM-DD`), `hourly`, `minutely`, sessions, peaks; limits stored in the DB
+- `compute_app_scale_factors()` / `record_app_deltas()` — per-app accounting (scaled `/proc/pid/io` estimates plus deltas from the root conntrack collector)
 
 **`network_monitor.py`** — `NetworkMonitor` reads interface stats from `/proc/net/dev`, detects SSID via `iwgetid`/`iwconfig`/`nmcli`, calculates rates from deltas, parses signal quality from `iwconfig`, reads gateway IP from `/proc/net/route` (or `ip route`), looks up MAC via `/proc/net/arp` (with ping fallback to populate the table), and maps OUI prefixes to vendor names.
 
@@ -251,17 +251,17 @@ iwgetid/iwconfig/nmcli         /proc/net/dev
                            │
                     ┌──────┴──────┐
                     ▼              ▼
-              wifi_usage.json   Limits checks
-              (daily/hourly/    (AlertManager)
-               minutely/per-       │
-               app data)           ▼
+              wifi_usage.db    Limits checks
+              (SQLite: daily/  (AlertManager)
+               hourly/minute-      │
+               ly, per-app)        ▼
                               Notifications
                               (notify-send/
                                notify-send.sh/
                                zenity)
 ```
 
-In daemon mode, measurements are collected every `interval` seconds (default 0.5). Deltas are accumulated into daily/hourly/minutely buckets. Per-app data is sampled every 60 seconds via `AppManager.check_high_usage_apps()` — it prefers the root conntrack collector snapshot (when installed and fresh) and otherwise falls back to `/proc/pid/io` estimates scaled to the real interface delta. Data is flushed to disk every `SAVE_INTERVAL` seconds.
+In daemon mode, measurements are collected every `interval` seconds (default 0.5). Deltas are accumulated into daily/hourly/minutely buckets. Per-app data is sampled every 60 seconds via `AppManager.check_high_usage_apps()` — it prefers the root conntrack collector snapshot (when installed and fresh) and otherwise falls back to `/proc/pid/io` estimates scaled to the real interface delta. Data is flushed to disk every `SAVE_INTERVAL` seconds (5s, so the daemon stays near-idle), and SSID/signal/gateway lookups that spawn subprocesses are cached and refreshed every 5 seconds.
 
 ## Data Storage
 
@@ -269,15 +269,30 @@ All paths respect `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and `XDG
 
 | File | Default Path | Contents |
 |------|-------------|----------|
-| Usage data | `~/.local/share/wifi-tracker/wifi_usage.json` | Per-SSID totals, daily/hourly/minutely history, app usage, gateway lists, safe/kill lists |
-| Limits | `~/.local/share/wifi-tracker/wifi_limits.json` | Per-SSID cap size/interval, notification flags, custom start dates |
-| Backup | `~/.local/share/wifi-tracker/wifi_usage.json.bak` | Previous state before each save |
+| Database | `~/.local/share/wifi-tracker/wifi_usage.db` | SQLite store: per-SSID state, daily/hourly/minutely history, app usage, gateways, safe/kill lists, limits, metadata (WAL mode) |
+| Archived JSON | `~/.local/share/wifi-tracker/wifi_usage.json.migrated` | Pre-migration JSON (kept as a one-time backup) |
+| Backup | `~/.local/share/wifi-tracker/wifi_usage-<timestamp>.bak` | Consistent SQLite snapshot from `wifi-tracker backup` |
 | Daemon log | `~/.cache/wifi-tracker/daemon.log` | INFO-level daemon messages |
 | Error log | `~/.cache/wifi-tracker/error.log` | ERROR-level messages (monitoring loop, file I/O, etc.) |
 | PID file | `$XDG_RUNTIME_DIR/wifi-tracker/daemon.pid` | Daemon process ID for `stop` and staleness checks |
 | Per-app snapshot | `/run/wifi-tracker/per_app.json` | Cumulative per-app byte counts written by the root conntrack collector (mode 0644) |
 
-### JSON Structure (abbreviated)
+### Database Schema
+
+```sql
+ssids(ssid TEXT PRIMARY KEY, state TEXT)          -- per-SSID totals, lists, counters (JSON)
+daily(ssid, date, rx, tx, sessions, ...)          -- per-day rollups, PK (ssid, date)
+hourly(ssid, date, hour, total)                   -- per-hour graph buckets
+minutely(ssid, date, minute, total)               -- per-minute graph buckets
+app_usage(ssid, app, ts, sent, recv)              -- per-app deltas (indexed on ssid + ts)
+meta(key TEXT PRIMARY KEY, value TEXT)            -- metadata, alert settings, limits
+```
+
+Writes are incremental: only mutated buckets and new app-usage entries are persisted each `SAVE_INTERVAL`, so save cost is independent of data size.
+
+### Legacy JSON Structure (pre-migration, abbreviated)
+
+This is the structure the one-time migration imports from; the live store is the SQLite database above.
 
 ```json
 {

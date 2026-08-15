@@ -43,6 +43,16 @@ class WiFiTrackerBase(unittest.TestCase):
             fn(*args, **kwargs)
         return buf.getvalue()
 
+    def json_capture(self, fn, *args, **kwargs):
+        self.tracker._json_output = True
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                payload = fn(*args, **kwargs)
+        finally:
+            self.tracker._json_output = False
+        return payload, buf.getvalue()
+
 
 class TestSetLimit(WiFiTrackerBase):
     def test_valid_limit(self):
@@ -252,6 +262,42 @@ class TestNetworksMode(WiFiTrackerBase):
         self.assertIn("No saved networks", out)
 
 
+class TestBackupMode(WiFiTrackerBase):
+    def test_creates_timestamped_bak(self):
+        self.tracker.data_manager.update_usage("Home", 1000, 1000)
+        self.tracker.data_manager.update_usage("Home", 2000, 2000)
+        self.tracker.data_manager.save_data()
+
+        out = self.capture(self.tracker.backup_mode)
+
+        self.assertIn("Backup created", out)
+        backups = list(Path(self.data_dir).rglob("wifi_usage-*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertGreater(backups[0].stat().st_size, 0)
+        self.assertIn(str(backups[0]), out)
+
+    def test_backup_is_valid_sqlite_db(self):
+        self.tracker.data_manager.update_usage("Home", 1000, 1000)
+        self.tracker.data_manager.update_usage("Home", 2000, 2000)
+        self.tracker.data_manager.save_data()
+        self.tracker.backup_mode()
+
+        import sqlite3
+
+        backup = next(Path(self.data_dir).rglob("wifi_usage-*.bak"))
+        with sqlite3.connect(str(backup)) as conn:
+            rows = conn.execute("SELECT ssid FROM ssids").fetchall()
+        self.assertIn(("Home",), rows)
+
+    def test_backup_json(self):
+        payload, out = self.json_capture(self.tracker.backup_mode)
+        self.assertEqual(payload["ok"], True)
+        self.assertIn("backup_path", payload)
+        self.assertGreater(payload["size_bytes"], 0)
+        data = json.loads(out)
+        self.assertIn("backup_path", data)
+
+
 class TestRequestShutdown(WiFiTrackerBase):
     def test_sets_running_false(self):
         self.tracker.running = True
@@ -317,6 +363,10 @@ class TestMain(unittest.TestCase):
         mock_tracker, _ = self.run_main(["cleanup"])
         mock_tracker.return_value.cleanup_data.assert_called_once_with(90)
 
+    def test_dispatch_backup(self):
+        mock_tracker, _ = self.run_main(["backup"])
+        mock_tracker.return_value.backup_mode.assert_called_once_with()
+
     def test_dispatch_perapp_status(self):
         mock_tracker, _ = self.run_main(["perapp"])
         mock_tracker.return_value.perapp_mode.assert_called_once()
@@ -351,16 +401,6 @@ class TestMain(unittest.TestCase):
 
 
 class TestJsonOutput(WiFiTrackerBase):
-    def json_capture(self, fn, *args, **kwargs):
-        self.tracker._json_output = True
-        buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                payload = fn(*args, **kwargs)
-        finally:
-            self.tracker._json_output = False
-        return payload, buf.getvalue()
-
     def test_non_json_mode_prints_human_output(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -491,11 +531,74 @@ class TestTodayRange(WiFiTrackerBase):
         self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 600 / (7 * 86400))
         self.assertAlmostEqual(payload["rate_up_bytes_per_sec"], 500 / (7 * 86400))
 
-    def test_12m_excludes_stale_records(self):
+    def test_12M_excludes_stale_records(self):
         self.seed_daily(100, 200, offset_days=0)
         self.seed_daily(9000, 9000, offset_days=380)
-        payload = self.tracker.today_mode("12m")
+        payload = self.tracker.today_mode("12M")
         self.assertEqual(payload["usage_bytes"], 300)
+
+    def test_14d_sums_daily_records(self):
+        self.seed_daily(100, 200, offset_days=0)
+        self.seed_daily(500, 300, offset_days=10)
+        self.seed_daily(9000, 9000, offset_days=30)
+        payload = self.tracker.today_mode("14d")
+        self.assertEqual(payload["range"], "14d")
+        self.assertEqual(payload["usage_bytes"], 1100)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 600 / (14 * 86400))
+        self.assertAlmostEqual(payload["rate_up_bytes_per_sec"], 500 / (14 * 86400))
+
+    def test_2w_sums_daily_records(self):
+        self.seed_daily(100, 200, offset_days=0)
+        self.seed_daily(500, 300, offset_days=12)
+        payload = self.tracker.today_mode("2w")
+        self.assertEqual(payload["range"], "2w")
+        self.assertEqual(payload["usage_bytes"], 1100)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 600 / (14 * 86400))
+        self.assertAlmostEqual(payload["rate_up_bytes_per_sec"], 500 / (14 * 86400))
+
+    def test_14h_uses_minutely_buckets(self):
+        from datetime import datetime, timedelta
+
+        now = datetime.now()
+        fresh = (now - timedelta(minutes=5)).strftime("%H:%M")
+        stale = (now - timedelta(hours=20)).strftime("%H:%M")
+        today = now.strftime("%Y-%m-%d")
+        ssid = self.tracker.data_manager.usage_data.setdefault("Home", {})
+        daily = ssid.setdefault("daily", {}).setdefault(today, {})
+        daily["minutely"] = {fresh: 60, stale: 1000}
+        payload = self.tracker.today_mode("14h")
+        self.assertEqual(payload["range"], "14h")
+        self.assertEqual(payload["usage_bytes"], 60)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 30 / (14 * 3600))
+
+    def test_30m_uses_minutely_buckets(self):
+        from datetime import datetime, timedelta
+
+        now = datetime.now()
+        fresh = (now - timedelta(minutes=5)).strftime("%H:%M")
+        stale = (now - timedelta(hours=2)).strftime("%H:%M")
+        today = now.strftime("%Y-%m-%d")
+        ssid = self.tracker.data_manager.usage_data.setdefault("Home", {})
+        daily = ssid.setdefault("daily", {}).setdefault(today, {})
+        daily["minutely"] = {fresh: 60, stale: 1000}
+        payload = self.tracker.today_mode("30m")
+        self.assertEqual(payload["range"], "30m")
+        self.assertEqual(payload["usage_bytes"], 60)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 30 / (30 * 60))
+
+    def test_invalid_range_rejected_by_parser(self):
+        from wifi_tracker_modules.cli import _range_type
+
+        with self.assertRaises(Exception):
+            _range_type("banana")
+        with self.assertRaises(Exception):
+            _range_type("0d")
+        with self.assertRaises(Exception):
+            _range_type("30M X")
+        self.assertEqual(_range_type("14d"), "14d")
+        self.assertEqual(_range_type("2w"), "2w")
+        self.assertEqual(_range_type("30m"), "30m")
+        self.assertEqual(_range_type("3M"), "3M")
 
     def test_1h_uses_minutely_buckets(self):
         from datetime import datetime, timedelta
