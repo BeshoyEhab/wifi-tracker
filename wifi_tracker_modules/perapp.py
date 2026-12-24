@@ -121,18 +121,27 @@ def reexec_as_root(action: str, interface: str | None = None) -> None:
     args = [action]
     if interface:
         args += ["--interface", interface]
+    # -P (PYTHONSAFEPATH) keeps the caller's cwd off sys.path when running
+    # as root, so a malicious local wifi_tracker_modules/ cannot shadow the
+    # installed package. Strip Python/loader env vars before elevating too.
     cmd = [
         "sudo",
         "env",
         "PYTHONDONTWRITEBYTECODE=1",
         sys.executable,
+        "-P",
         "-m",
         "wifi_tracker_modules.cli",
         "perapp",
         *args,
     ]
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("PYTHON") and key not in ("LD_PRELOAD", "LD_LIBRARY_PATH")
+    }
     try:
-        os.execvpe("sudo", cmd, os.environ)
+        os.execvpe("sudo", cmd, env)
     except OSError as e:
         print(f"Failed to re-exec under sudo: {e}", file=sys.stderr)
         sys.exit(1)

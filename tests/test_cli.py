@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -399,6 +400,11 @@ class TestMain(unittest.TestCase):
         mock_tracker, _ = self.run_main(["status", "--json"])
         self.assertIn("status_mode", str(mock_tracker.return_value.method_calls))
 
+    def test_dispatch_status_json_before_subcommand(self):
+        mock_tracker, _ = self.run_main(["--json", "status"])
+        self.assertTrue(mock_tracker.return_value._json_output)
+        self.assertIn("status_mode", str(mock_tracker.return_value.method_calls))
+
 
 class TestJsonOutput(WiFiTrackerBase):
     def test_non_json_mode_prints_human_output(self):
@@ -531,7 +537,7 @@ class TestTodayRange(WiFiTrackerBase):
         self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 600 / (7 * 86400))
         self.assertAlmostEqual(payload["rate_up_bytes_per_sec"], 500 / (7 * 86400))
 
-    def test_12M_excludes_stale_records(self):
+    def test_12m_excludes_stale_records(self):
         self.seed_daily(100, 200, offset_days=0)
         self.seed_daily(9000, 9000, offset_days=380)
         payload = self.tracker.today_mode("12M")
@@ -589,11 +595,11 @@ class TestTodayRange(WiFiTrackerBase):
     def test_invalid_range_rejected_by_parser(self):
         from wifi_tracker_modules.cli import _range_type
 
-        with self.assertRaises(Exception):
+        with self.assertRaises(argparse.ArgumentTypeError):
             _range_type("banana")
-        with self.assertRaises(Exception):
+        with self.assertRaises(argparse.ArgumentTypeError):
             _range_type("0d")
-        with self.assertRaises(Exception):
+        with self.assertRaises(argparse.ArgumentTypeError):
             _range_type("30M X")
         self.assertEqual(_range_type("14d"), "14d")
         self.assertEqual(_range_type("2w"), "2w")
@@ -614,6 +620,64 @@ class TestTodayRange(WiFiTrackerBase):
         self.assertEqual(payload["range"], "1h")
         self.assertEqual(payload["usage_bytes"], 60)
         self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 30 / 3600)
+
+    def test_limit_percent_uses_limit_interval_not_selected_range(self):
+        from datetime import datetime, timedelta
+
+        self.seed_daily(2500, 2500)
+        now = datetime.now()
+        fresh = (now - timedelta(minutes=5)).strftime("%H:%M")
+        ssid = self.tracker.data_manager.usage_data["Home"]
+        ssid["daily"][now.strftime("%Y-%m-%d")]["minutely"] = {fresh: 100}
+        self.tracker.data_manager.limits_data["Home"] = {
+            "limit": 1000,
+            "interval": "monthly",
+        }
+        payload = self.tracker.today_mode("1h")
+        self.assertEqual(payload["usage_bytes"], 100)
+        self.assertEqual(payload["limit_percent"], 500.0)
+
+    def test_1h_window_crosses_midnight(self):
+        from datetime import datetime as real_datetime
+
+        class FakeDateTime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 25, 0, 10, 0)
+
+        ssid = self.tracker.data_manager.usage_data.setdefault("Home", {})
+        ssid["daily"] = {
+            "2026-12-24": {"minutely": {"23:55": 500}},
+            "2026-12-25": {"minutely": {"00:05": 100}},
+        }
+        with mock.patch("wifi_tracker_modules.cli.datetime", FakeDateTime):
+            payload = self.tracker.today_mode("1h")
+        self.assertEqual(payload["usage_bytes"], 600)
+        self.assertAlmostEqual(payload["rate_down_bytes_per_sec"], 300 / 3600)
+
+
+class TestPollingInterval(WiFiTrackerBase):
+    def test_interval_above_five_seconds_records_delta(self):
+        from datetime import datetime, timedelta
+
+        self.tracker.interval = 10.0
+        self.tracker.monitor = mock.MagicMock()
+        self.tracker.process_manager = mock.MagicMock()
+        t0 = datetime(2026, 1, 1, 12, 0, 0)
+        self.tracker.data_manager.update_usage("Home", 1000, 500, timestamp=t0)
+        measurement = {
+            "ssid": "Home",
+            "timestamp": t0 + timedelta(seconds=10),
+            "rx_bytes": 2000,
+            "tx_bytes": 900,
+            "rx_rate": 100.0,
+            "tx_rate": 40.0,
+            "gateway_ip": None,
+        }
+        self.tracker._monitoring_tick(measurement, "Home", set())
+        ssid_data = self.tracker.data_manager.usage_data["Home"]
+        self.assertEqual(ssid_data["total_rx"], 1000)
+        self.assertEqual(ssid_data["total_tx"], 400)
 
 
 if __name__ == "__main__":

@@ -96,14 +96,51 @@ class DisplayManager:
                 )
             )
             end_date = custom_end_date if custom_end_date else datetime.now()
-            current_date = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
-            end_date = end_date.replace(hour=23, minute=59, second=59, microsecond=999999)
+            if custom_end_date and (
+                custom_end_date.hour == 0
+                and custom_end_date.minute == 0
+                and custom_end_date.second == 0
+                and custom_end_date.microsecond == 0
+            ):
+                # A date-only --to-date includes the whole end day.
+                end_date = custom_end_date.replace(
+                    hour=23, minute=59, second=59, microsecond=999999
+                )
 
-            while current_date <= end_date:
-                date_str = current_date.strftime("%Y-%m-%d")
-                daily_data = ssid_data.get("daily", {}).get(date_str, {})
-                period_usage += daily_data.get("rx", 0) + daily_data.get("tx", 0)
-                current_date += timedelta(days=1)
+            daily = ssid_data.get("daily", {})
+            day_start = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
+            last_day = end_date.replace(hour=0, minute=0, second=0, microsecond=0)
+            while day_start <= last_day:
+                day_end = day_start + timedelta(days=1) - timedelta(microseconds=1)
+                overlap_start = max(start_date, day_start)
+                overlap_end = min(end_date, day_end)
+                if overlap_end >= overlap_start:
+                    day_data = daily.get(day_start.strftime("%Y-%m-%d"), {})
+                    if overlap_start <= day_start and overlap_end >= day_end:
+                        # Whole day covered: use the authoritative daily totals.
+                        period_usage += day_data.get("rx", 0) + day_data.get("tx", 0)
+                    else:
+                        # Partial day: sum only the buckets inside the window so
+                        # sub-day ranges don't round up to whole days.
+                        minutely = day_data.get("minutely", {})
+                        if minutely:
+                            start_key = overlap_start.strftime("%H:%M")
+                            end_key = overlap_end.strftime("%H:%M")
+                            for minute_key, value in minutely.items():
+                                if start_key <= minute_key <= end_key:
+                                    period_usage += value
+                        else:
+                            hourly = day_data.get("hourly", {})
+                            if hourly:
+                                start_hour = overlap_start.strftime("%H")
+                                end_hour = overlap_end.strftime("%H")
+                                for hour_key, value in hourly.items():
+                                    if start_hour <= hour_key <= end_hour:
+                                        period_usage += value
+                            else:
+                                # Legacy/seed data with no bucket history.
+                                period_usage += day_data.get("rx", 0) + day_data.get("tx", 0)
+                day_start += timedelta(days=1)
             return period_usage
 
         if interval == "daily":
@@ -677,8 +714,13 @@ class DisplayManager:
         limit: int = 0,
         top_app: str = "",
         range_label: str = "Today",
+        limit_usage: int | None = None,
     ) -> None:
-        """Print a compact one-line status."""
+        """Print a compact one-line status.
+
+        ``limit_usage`` is the usage in the limit's own interval (daily/weekly/
+        monthly). It defaults to ``today_usage`` for backwards compatibility.
+        """
         size_today = self.format_bytes(today_usage)
         size_total = self.format_bytes(total_usage)
         up = self.format_rate(rate_up)
@@ -689,7 +731,8 @@ class DisplayManager:
         parts.append(f"Total: {size_total}")
         parts.append(f"↑{up} ↓{down}")
         if limit > 0:
-            pct = (today_usage / limit) * 100
+            usage_for_limit = today_usage if limit_usage is None else limit_usage
+            pct = (usage_for_limit / limit) * 100
             parts.append(f"Limit: {pct:.0f}%")
         if top_app:
             parts.append(f"Top: {top_app}")
@@ -715,6 +758,7 @@ class DisplayManager:
         limit: int = 0,
         top_app: str = "",
         range_label: str = "Today",
+        limit_usage: int | None = None,
     ) -> dict[str, Any]:
         """Format status data as JSON-serializable dict."""
         result = {
@@ -730,9 +774,10 @@ class DisplayManager:
             "rate_down_human": self.format_rate(rate_down),
         }
         if limit > 0:
+            usage_for_limit = today_usage if limit_usage is None else limit_usage
             result["limit_bytes"] = limit
             result["limit_human"] = self.format_bytes(limit)
-            result["limit_percent"] = round((today_usage / limit) * 100, 1)
+            result["limit_percent"] = round((usage_for_limit / limit) * 100, 1)
         if top_app:
             result["top_app"] = top_app
         return result

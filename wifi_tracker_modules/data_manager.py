@@ -1004,6 +1004,7 @@ class DataManager:
         rx_rate: float = 0,
         tx_rate: float = 0,
         gateway_ip: str | None = None,
+        max_gap_seconds: float = 5.0,
     ) -> None:
         """
         Update usage data for a specific SSID using delta-based tracking.
@@ -1015,6 +1016,9 @@ class DataManager:
             timestamp (datetime, optional): Measurement timestamp. Defaults to now.
             rx_rate (float, optional): Current download rate. Defaults to 0.
             tx_rate (float, optional): Current upload rate. Defaults to 0.
+            max_gap_seconds (float, optional): Timestamp gap above which the
+                accumulated counter delta is discarded (daemon restart/sleep).
+                Callers with a slow polling interval should raise this.
         """
         if timestamp is None:
             timestamp = datetime.now()
@@ -1102,7 +1106,7 @@ class DataManager:
             try:
                 last_seen = datetime.fromisoformat(last_seen_str)
                 gap_seconds = (timestamp - last_seen).total_seconds()
-                if gap_seconds > 5.0:
+                if gap_seconds > max_gap_seconds:
                     large_gap = True
             except ValueError:
                 pass

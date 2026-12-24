@@ -246,6 +246,27 @@ class TestProcessCommand(unittest.TestCase):
             self.assertEqual(pc.process_command(1234), "uv")
 
 
+class TestPerappRootReexec(unittest.TestCase):
+    def test_reexec_uses_safe_path_and_sanitized_env(self):
+        with (
+            mock.patch.object(perapp.os, "execvpe") as mock_exec,
+            mock.patch.dict(
+                os.environ,
+                {"PYTHONPATH": "/tmp/evil", "PYTHONHOME": "/tmp/evil"},
+            ),
+        ):
+            perapp.reexec_as_root("install", "wlan0")
+        _program, cmd, env = mock_exec.call_args[0]
+        self.assertEqual(cmd[0], "sudo")
+        self.assertEqual(cmd[1], "env")
+        self.assertIn("-P", cmd)
+        self.assertLess(cmd.index("-P"), cmd.index("-m"))
+        self.assertIn("wlan0", cmd)
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("PYTHONHOME", env)
+        self.assertIn("PATH", env)
+
+
 class TestPerappSnapshot(unittest.TestCase):
     def setUp(self):
         self.test_dir = tempfile.mkdtemp()

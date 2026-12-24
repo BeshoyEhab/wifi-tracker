@@ -197,7 +197,7 @@ wifi_tracker_modules/
 - `get_log_file()` → `~/.cache/wifi-tracker/daemon.log`
 - `get_error_log_file()` → `~/.cache/wifi-tracker/error.log`
 
-Constants: `SAVE_INTERVAL=5`, `CLEANUP_DAYS=90`, `MINUTELY_MAX_ENTRIES=120`, `NEW_APP_THRESHOLD=5`, `APP_LOAD_DAYS=7`.
+Constants: `SAVE_INTERVAL=5`, `CLEANUP_DAYS=90`, `MINUTELY_MAX_ENTRIES=1440`, `NEW_APP_THRESHOLD=5`, `APP_LOAD_DAYS=7`.
 
 **`data_manager.py`** — `DataManager` persistence backed by SQLite (stdlib `sqlite3`, WAL mode):
 - Incremental writes: only per-SSID state blobs that actually changed, buckets mutated since the last save, and new app-usage entries are written — history is never rewritten, so save cost stays constant as data grows. A short-lived CLI process only writes SSIDs it edited, so it can never roll back the daemon's fresher counters

@@ -100,7 +100,13 @@ def _inject_json_flag(parser: argparse.ArgumentParser) -> None:
                     if id(sub) in seen:
                         continue
                     seen.add(id(sub))
-                    sub.add_argument("--json", "-j", action="store_true", help=argparse.SUPPRESS)
+                    sub.add_argument(
+                        "--json",
+                        "-j",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help=argparse.SUPPRESS,
+                    )
                     walk(sub)
 
     walk(parser)
@@ -297,6 +303,7 @@ class WiFiTracker:
                 measurement["rx_rate"],
                 measurement["tx_rate"],
                 measurement.get("gateway_ip"),
+                max_gap_seconds=max(5.0, self.interval * 2.0),
             )
 
             current_usage = self.alert_manager.get_current_period_usage(
@@ -503,6 +510,7 @@ class WiFiTracker:
                     current_measurement.get("rx_rate", 0),
                     current_measurement.get("tx_rate", 0),
                     current_measurement.get("gateway_ip"),
+                    max_gap_seconds=max(5.0, self.interval * 2.0),
                 )
 
             if (
@@ -1003,6 +1011,13 @@ class WiFiTracker:
         rate_up = window_tx / elapsed if elapsed > 0 else 0.0
         limit_info = self.data_manager.limits_data.get(current_ssid, {})
         limit = limit_info.get("limit", 0)
+        limit_usage = None
+        if limit > 0:
+            usage_from = limit_info.get("usage_from")
+            limit_start = datetime.strptime(usage_from, "%Y-%m-%d") if usage_from else None
+            limit_usage = self.display_manager._calculate_period_usage(
+                ssid_data, limit_info.get("interval", "monthly"), limit_start, None
+            )
         top_app = ""
         try:
             apps = self.process_manager.get_top_network_apps(limit=1)
@@ -1020,9 +1035,18 @@ class WiFiTracker:
             limit,
             top_app,
             range_label=label,
+            limit_usage=limit_usage,
         )
         self.display_manager.print_quick_status(
-            current_ssid, window_usage, total, rate_up, rate_down, limit, top_app, label
+            current_ssid,
+            window_usage,
+            total,
+            rate_up,
+            rate_down,
+            limit,
+            top_app,
+            label,
+            limit_usage=limit_usage,
         )
         return payload
 
@@ -1038,13 +1062,6 @@ class WiFiTracker:
         today's usage.
         """
         daily = ssid_data.get("daily", {})
-        if range_str == "1h":
-            minutely = daily.get(now.strftime("%Y-%m-%d"), {}).get("minutely", {})
-            start_time = (now - timedelta(hours=1)).strftime("%H:%M")
-            combined = sum(v for k, v in minutely.items() if k >= start_time)
-            half = combined // 2
-            return half, combined - half, "1h", 3600.0
-
         if range_str == "24h" or range_str in ("", "today"):
             today_data = daily.get(now.strftime("%Y-%m-%d"), {})
             midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1081,9 +1098,7 @@ class WiFiTracker:
                 tx += day_data.get("tx", 0)
         return rx, tx, range_str, float(days * 86400)
 
-    def _minutely_window(
-        self, daily: dict, now: datetime, minutes: int
-    ) -> tuple[int, int, float]:
+    def _minutely_window(self, daily: dict, now: datetime, minutes: int) -> tuple[int, int, float]:
         """Sum minutely buckets over the last N minutes, split evenly rx/tx."""
         rx = tx = 0
         ts = now - timedelta(minutes=minutes)
@@ -1704,7 +1719,7 @@ _ALL_COMMANDS = [
 
 _COMMAND_FLAGS = {
     "status": ["--all", "--from-date", "--to-date", "--range"],
-    "graph": ["--range", "--from-date", "--to-date"],
+    "graph": ["--range"],
     "today": ["--range"],
     "top-apps": ["--days"],
     "daemon": ["--interface", "--interval"],

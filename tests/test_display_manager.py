@@ -85,6 +85,47 @@ class TestCalculatePeriodUsage(unittest.TestCase):
         usage = self.dm._calculate_period_usage(data, "monthly", start, end)
         self.assertEqual(usage, 20)
 
+    def test_custom_subday_range_uses_minutely_buckets(self):
+        start = datetime(2026, 1, 1, 10, 0)
+        end = datetime(2026, 1, 1, 11, 0)
+        data = {
+            "daily": {
+                "2026-01-01": {
+                    "rx": 9999,
+                    "tx": 9999,
+                    "minutely": {
+                        "09:58": 100,
+                        "10:00": 10,
+                        "10:30": 20,
+                        "11:00": 30,
+                        "11:05": 500,
+                    },
+                }
+            }
+        }
+        usage = self.dm._calculate_period_usage(data, "daily", start, end)
+        self.assertEqual(usage, 60)
+
+    def test_custom_range_crossing_midnight_uses_partial_days(self):
+        start = datetime(2026, 1, 1, 22, 0)
+        end = datetime(2026, 1, 2, 12, 0)
+        data = {
+            "daily": {
+                "2026-01-01": {
+                    "rx": 5000,
+                    "tx": 5000,
+                    "minutely": {"21:59": 1000, "22:00": 10, "23:30": 20},
+                },
+                "2026-01-02": {
+                    "rx": 5000,
+                    "tx": 5000,
+                    "minutely": {"00:10": 30, "11:59": 40, "12:30": 500},
+                },
+            }
+        }
+        usage = self.dm._calculate_period_usage(data, "daily", start, end)
+        self.assertEqual(usage, 100)
+
 
 class TestBuildWatchDisplay(unittest.TestCase):
     def setUp(self):
@@ -173,6 +214,19 @@ class TestPrintQuickStatus(unittest.TestCase):
         self.assertIn("Limit: 50%", out)
         self.assertIn("firefox", out)
 
+    def test_limit_uses_explicit_limit_period_usage(self):
+        out = self.capture(
+            self.dm.print_quick_status,
+            "HomeWiFi",
+            100,
+            5000,
+            10.0,
+            20.0,
+            limit=2000,
+            limit_usage=1500,
+        )
+        self.assertIn("Limit: 75%", out)
+
 
 class TestPrintAppCommands(unittest.TestCase):
     def setUp(self):
@@ -220,6 +274,12 @@ class TestJsonHelpers(unittest.TestCase):
         data = self.dm.format_status_json("HomeWiFi", 1000, 5000, 10.0, 20.0, limit=2000)
         self.assertEqual(data["limit_bytes"], 2000)
         self.assertEqual(data["limit_percent"], 50.0)
+
+    def test_format_status_json_with_explicit_limit_period_usage(self):
+        data = self.dm.format_status_json(
+            "HomeWiFi", 100, 5000, 10.0, 20.0, limit=2000, limit_usage=1500
+        )
+        self.assertEqual(data["limit_percent"], 75.0)
 
     def test_format_status_json_with_top_app(self):
         data = self.dm.format_status_json("HomeWiFi", 1000, 5000, 0, 0, top_app="brave")

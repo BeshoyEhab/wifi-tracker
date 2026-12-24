@@ -1,3 +1,4 @@
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -107,6 +108,22 @@ class TestAskHighUsageAction(unittest.TestCase):
         with mock.patch.object(self.nm, "_ask_with_notify_send_sh", return_value="Kill always"):
             result = self.nm.ask_high_usage_action("HomeWiFi", "firefox", "1GB", "1h")
         self.assertEqual(result, "kill_always")
+
+    def test_notify_send_sh_quotes_untrusted_arguments(self):
+        self.nm.notify_send_sh = True
+        ssid = 'Home"; touch /tmp/pwned #'
+        app = "firefox $(id)"
+        with mock.patch.object(self.nm, "_ask_with_notify_send_sh", return_value="") as mock_ask:
+            self.nm.ask_high_usage_action(ssid, app, "1GB", "1h")
+        actions = mock_ask.call_args[0][2]
+        self.assertEqual(
+            shlex.split(actions["Safe always"]),
+            ["wifi-tracker", "mark-safe", ssid, app, "--always"],
+        )
+        self.assertEqual(
+            shlex.split(actions["Kill always"]),
+            ["wifi-tracker", "kill-app", ssid, app, "--always"],
+        )
 
     def test_zenity_safe(self):
         self.nm.notify_send_sh = False

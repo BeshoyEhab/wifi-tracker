@@ -39,6 +39,12 @@ class TestCompletionOutput(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual("".join(out).split(), ["install", "remove", "status"])
 
+    def test_graph_flags_only_include_supported_options(self):
+        out = run_completion("fish", "--", "wifi-tracker graph --")
+        self.assertIn("--range", out)
+        self.assertNotIn("--from-date", out)
+        self.assertNotIn("--to-date", out)
+
     def test_zsh_has_no_padded_whitespace_in_entries(self):
         out = run_completion("zsh", "", "wifi-tracker")
         for line in out:

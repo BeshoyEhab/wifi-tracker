@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parent.parent))
@@ -78,6 +79,39 @@ class TestDataManager(unittest.TestCase):
         self.data_manager.update_usage(ssid, 200, 200)
         self.assertEqual(self.data_manager.usage_data[ssid]["total_rx"], 1100)
 
+    def test_minutely_retention_covers_full_day(self):
+        ssid = "LongRangeWiFi"
+        start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        for i in range(150):
+            self.data_manager.update_usage(
+                ssid,
+                1000 * (i + 1),
+                500 * (i + 1),
+                timestamp=start + timedelta(minutes=i),
+                max_gap_seconds=90.0,
+            )
+        minutely = self.data_manager.usage_data[ssid]["daily"][start.strftime("%Y-%m-%d")][
+            "minutely"
+        ]
+        self.assertEqual(len(minutely), 150)
+        self.assertIn("00:00", minutely)
+        self.assertIn("02:29", minutely)
+
+    def test_update_usage_counts_delta_across_gap_within_limit(self):
+        ssid = "SlowPollWiFi"
+        t0 = datetime(2026, 1, 1, 12, 0, 0)
+        self.data_manager.update_usage(ssid, 1000, 500, timestamp=t0, max_gap_seconds=20.0)
+        self.data_manager.update_usage(
+            ssid,
+            2000,
+            900,
+            timestamp=t0 + timedelta(seconds=10),
+            max_gap_seconds=20.0,
+        )
+        ssid_data = self.data_manager.usage_data[ssid]
+        self.assertEqual(ssid_data["total_rx"], 1000)
+        self.assertEqual(ssid_data["total_tx"], 400)
+
     def test_update_usage_after_config_only_ssid(self):
         """An SSID created by a config edit (no counters yet) survives update_usage.
 
@@ -93,7 +127,9 @@ class TestDataManager(unittest.TestCase):
 
         self.assertEqual(self.data_manager.usage_data[ssid]["total_rx"], 1000)
         self.assertEqual(self.data_manager.usage_data[ssid]["total_tx"], 1000)
-        self.assertEqual(self.data_manager.usage_data[ssid]["known_gateways"][0]["ip"], "192.168.1.1")
+        self.assertEqual(
+            self.data_manager.usage_data[ssid]["known_gateways"][0]["ip"], "192.168.1.1"
+        )
         today = self.data_manager.usage_data[ssid]["daily"].popitem()[1]
         self.assertEqual(today["rx"], 1000)
 
@@ -182,7 +218,7 @@ class TestDataManager(unittest.TestCase):
         self.assertIsInstance(result, list)
         self.assertEqual(len(result), 31)
 
-    def test_get_usage_for_graph_3M(self):
+    def test_get_usage_for_graph_3m(self):
         """Test arbitrary monthly graph data"""
         ssid = "MonthWiFi"
         self.data_manager.update_usage(ssid, 1000, 1000)
@@ -509,9 +545,7 @@ class TestDataIntegrity(unittest.TestCase):
         check = DataManager(str(self.data_file), str(self.limits_file))
         # CLI's save must not have rolled Home back to 1000.
         self.assertEqual(check.usage_data["Home"]["total_rx"], 2000)
-        self.assertIn(
-            "192.168.10.1", [g["ip"] for g in check.get_known_gateways("Cafe")]
-        )
+        self.assertIn("192.168.10.1", [g["ip"] for g in check.get_known_gateways("Cafe")])
 
 
 if __name__ == "__main__":

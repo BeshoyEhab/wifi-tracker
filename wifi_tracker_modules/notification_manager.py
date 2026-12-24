@@ -3,6 +3,7 @@ Notification Manager Module for WiFi Tracker
 Handles system notifications using notify-send.sh, zenity, or plain notify-send
 """
 
+import shlex
 import shutil
 import subprocess
 import time
@@ -163,7 +164,7 @@ class NotificationManager:
             return "ignored"
 
         # Fallback: plain notification
-        trust_cmd = f'wifi-tracker trust-gateway "{ssid}" {gateway_ip}'
+        trust_cmd = f"wifi-tracker trust-gateway {shlex.quote(ssid)} {shlex.quote(gateway_ip)}"
         self.send_notification(
             "Unknown Gateway Detected",
             f"{body}\nRun: {trust_cmd}",
@@ -179,8 +180,10 @@ class NotificationManager:
         if self.quiet:
             return "ignored"
         body = f"{app_name} used {size} in {window}!"
-        safe_always_cmd = f"wifi-tracker mark-safe {ssid} {app_name} --always"
-        kill_always_cmd = f"wifi-tracker kill-app {ssid} {app_name} --always"
+        quoted_ssid = shlex.quote(ssid)
+        quoted_app = shlex.quote(app_name)
+        safe_always_cmd = f"wifi-tracker mark-safe {quoted_ssid} {quoted_app} --always"
+        kill_always_cmd = f"wifi-tracker kill-app {quoted_ssid} {quoted_app} --always"
 
         # Use notify-send.sh (preferred) or zenity, never both
         if self.notify_send_sh:
