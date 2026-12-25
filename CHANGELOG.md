@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
+### Changed
+- Now on PyPI as `wifi-usage-tracker`, because PyPI does not allow the name
+  `wifi-tracker`. The command is still `wifi-tracker` and your data stays where it
+  is. If you installed an older version, uninstall `wifi-tracker` first, or use
+  `install.sh`, which does it for you.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

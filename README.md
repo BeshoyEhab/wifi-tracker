@@ -35,16 +35,20 @@ Monitor WiFi usage with live rates, data caps, per-app tracking, rogue gateway d
 
 ## Installation
 
-### pipx (recommended)
+The package is called `wifi-usage-tracker` on PyPI; the command is `wifi-tracker`.
+
+### uv or pipx (recommended)
 
 ```bash
-sudo apt install pipx   # Debian/Ubuntu
-pipx ensurepath
-pipx install .
+uv tool install wifi-usage-tracker
+# or
+pipx install wifi-usage-tracker
 ```
 
-Upgrade: `pipx upgrade wifi-tracker`
-Uninstall: `pipx uninstall wifi-tracker`
+Upgrade: `uv tool upgrade wifi-usage-tracker` or `pipx upgrade wifi-usage-tracker`
+Uninstall: `uv tool uninstall wifi-usage-tracker` or `pipx uninstall wifi-usage-tracker`
+
+Installed 0.3.0 or older? Uninstall `wifi-tracker` first; your data is kept.
 
 ### install.sh (with shell completions)
 
@@ -56,7 +60,7 @@ cd wifi-tracker
 
 Auto-detects `uv`, `pipx`, or `pip` and sets up bash/zsh/fish completions.
 
-### uv / pip (manual)
+### From a checkout (manual)
 
 ```bash
 uv tool install .

@@ -15,12 +15,22 @@ APP_NAME="wifi-tracker"
 install_package() {
     if command -v uv &>/dev/null; then
         echo "Installing with uv..."
+        # The package was called wifi-tracker up to 0.3.0
+        if uv tool list 2>/dev/null | grep -q '^wifi-tracker '; then
+            uv tool uninstall wifi-tracker
+        fi
         uv tool install "$SCRIPT_DIR" --force
     elif command -v pipx &>/dev/null; then
         echo "Installing with pipx..."
+        if pipx list --short 2>/dev/null | grep -q '^wifi-tracker '; then
+            pipx uninstall wifi-tracker
+        fi
         pipx install "$SCRIPT_DIR" --force
     elif command -v pip &>/dev/null; then
         echo "Installing with pip (user)..."
+        if pip show wifi-tracker &>/dev/null; then
+            pip uninstall -y wifi-tracker
+        fi
         pip install --user --force-reinstall "$SCRIPT_DIR"
     else
         echo "Error: No installer found. Install uv, pipx, or pip first."

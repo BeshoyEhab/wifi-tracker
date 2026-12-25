@@ -1,6 +1,6 @@
 [project]
-name = "wifi-tracker"
-version = "0.3.0"
+name = "wifi-usage-tracker"
+version = "0.3.1"
 description = "Track WiFi usage on Linux: live rates, data caps, quota forecasts and per-app traffic"
 readme = "README.md"
 license = "MIT"

@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/wifi-tracker/
+      url: https://pypi.org/project/wifi-usage-tracker/
     permissions:
       id-token: write
     steps:

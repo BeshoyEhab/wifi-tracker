@@ -102,7 +102,7 @@ changes are in `docs/superpowers/`.
 4. Publish a GitHub release for the tag. `.github/workflows/publish.yml` then tests,
    builds and uploads to PyPI. A version can never be uploaded twice.
 
-One-time PyPI setup (trusted publisher): project `wifi-tracker`, owner `BeshoyEhab`,
+One-time PyPI setup (trusted publisher): project `wifi-usage-tracker`, owner `BeshoyEhab`,
 repository `wifi-tracker`, workflow `publish.yml`, environment `pypi`.
 
 ## Reporting Issues

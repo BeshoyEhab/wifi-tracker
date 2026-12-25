@@ -13,10 +13,15 @@ tail ~/.cache/wifi-tracker/error.log     # no such file means no errors yet
 
 ```bash
 wifi-tracker backup
-git pull
-./install.sh
+uv tool upgrade wifi-usage-tracker   # or: pipx upgrade wifi-usage-tracker
 systemctl --user restart wifi-tracker
 ```
+
+From a git checkout, use `git pull && ./install.sh` instead of the upgrade line.
+
+**From 0.3.0 or older,** the package was called `wifi-tracker`. `install.sh` replaces
+it for you; otherwise uninstall `wifi-tracker` and install `wifi-usage-tracker`. If
+the service then fails to start, run `wifi-tracker install-service` again.
 
 The daemon keeps running the old version until it restarts. Without the systemd
 service, `wifi-tracker daemon` replaces the running one.
@@ -79,7 +84,7 @@ as your normal user; it asks for the password itself.
 ```bash
 wifi-tracker perapp remove       # deletes the collector and its history
 wifi-tracker remove-service
-uv tool uninstall wifi-tracker   # or: pipx uninstall wifi-tracker
+uv tool uninstall wifi-usage-tracker   # or: pipx uninstall wifi-usage-tracker
 ```
 
 Your data stays in `~/.local/share/wifi-tracker/` until you delete it.
