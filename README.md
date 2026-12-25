@@ -14,6 +14,7 @@ Monitor WiFi usage with live rates, data caps, per-app tracking, rogue gateway d
 - **Daemon mode** — background collection with double-fork, PID file, and systemd support
 - **Interactive dashboard** — Rich-powered `watch` mode with live-updating panels
 - **Data limits** — daily, weekly, or monthly caps per SSID with 80%/100% desktop alerts
+- **Quota forecast** — track a renewable, shared quota: what is left, when it runs out, how much to use per day
 - **High-usage alerts** — configurable threshold + time window (e.g. 2 GB in 1 hour)
 - **Accurate per-app tracking** — root conntrack collector (`perapp`) reads `/proc/net/nf_conntrack` for precise per-process traffic; `/proc/pid/io` fallback is scaled to the real interface delta so browser estimates never overcount
 - **Rogue gateway detection** — MITM protection: detects unknown gateways, prompts to trust/block, OUI vendor lookup
@@ -140,6 +141,22 @@ graph  → g
 | `alert show` | Display current alert threshold and window |
 | `alert THRESHOLD WINDOW` | Set high-usage alert (e.g. `2GB 1h`, `500M 30m`, `5G 2d`) |
 
+### Quota
+
+For plans with a fixed amount of data that you renew yourself, possibly shared
+with other devices.
+
+| Command | Description |
+|---------|-------------|
+| `renew SSID [SIZE] [--days N] [--date WHEN]` | Start a new cycle now, or at a past `WHEN` (`YYYY-MM-DD` or `'YYYY-MM-DD HH:MM'`). Size and days default to the last cycle's; repeating it within an hour corrects the cycle |
+| `remaining SSID SIZE` | Enter the remaining quota your provider shows |
+| `quota [SSID] [--history]` | What is left, daily rates, run-out range and daily budget; or past cycles |
+
+The tracker only sees this machine. Each `remaining` reading shows what the whole
+home used since the last one; subtracting this machine's traffic gives the other
+devices' daily rate. One or two readings a week are enough. This machine's own
+usage is forecast by whichever of three small models best predicts your history.
+
 ### Security
 
 | Command | Description |
@@ -160,7 +177,8 @@ graph  → g
 | Command | Description |
 |---------|-------------|
 | `stop` | Gracefully stop the daemon (SIGTERM + force-kill stragglers) |
-| `cleanup [DAYS]` | Purge daily records older than N days (default: 90) |
+| `cleanup [DAYS] [--all]` | Purge hourly/per-minute detail older than N days (default: 90); `--all` also deletes daily totals |
+| `export {daily,monthly,cycles} [SSID] [--output FILE]` | Export totals as CSV |
 | `backup` | Create a timestamped SQLite backup (`wifi_usage-*.bak`) via the sqlite3 backup API |
 | `install-service` | Install user systemd unit (`~/.config/systemd/user/wifi-tracker.service`) |
 | `remove-service` | Stop, disable, and remove the systemd unit |
@@ -181,6 +199,8 @@ wifi_tracker_modules/
 ├── display_manager.py       # Rich TUI, ASCII graph, one-line status, JSON formatters
 ├── alert_manager.py         # Limit checks, high-usage alerts, daily summaries
 ├── notification_manager.py  # Desktop notifications + interactive dialogs
+├── quota.py                 # Renewal cycles, provider readings, quota alerts
+├── forecast.py              # Small self-selecting usage models
 ├── app_manager.py           # New-app detection, high-usage app alerts
 ├── perapp.py                # Root collector reader + service management (perapp subcommand)
 └── perapp_collector.py      # Root conntrack collector (systemd system service)
@@ -286,6 +306,8 @@ hourly(ssid, date, hour, total)                   -- per-hour graph buckets
 minutely(ssid, date, minute, total)               -- per-minute graph buckets
 app_usage(ssid, app, ts, sent, recv)              -- per-app deltas (indexed on ssid + ts)
 meta(key TEXT PRIMARY KEY, value TEXT)            -- metadata, alert settings, limits
+quota_cycles(id, ssid, started_at, quota, ...)    -- one row per renewal
+quota_readings(cycle_id, ts, remaining, ...)      -- provider readings
 ```
 
 Writes are incremental: only mutated buckets and new app-usage entries are persisted each `SAVE_INTERVAL`, so save cost is independent of data size.
@@ -449,7 +471,7 @@ uv run pytest tests/
 uv run coverage run -m pytest tests/ && uv run coverage report
 ```
 
-Current test coverage (~64%): `DataManager` (storage CRUD, limits, gateways, app
+Current test coverage (~68%): `DataManager` (storage CRUD, limits, gateways, app
 lists, app scaling), `NetworkMonitor` (interface detection, SSID, rates, gateway
 lookup), `perapp`/`perapp_collector` (snapshot parsing, conntrack parsing, service
 management), `cli.py` (command handlers + subcommand dispatch + completion engine),

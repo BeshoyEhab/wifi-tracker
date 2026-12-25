@@ -44,7 +44,8 @@
 
 ## v0.3.0 — User-Requested Features
 Based on GitHub issues and community feedback. Possible additions:
-- Export data to CSV/JSON
+- [x] Export data to CSV/JSON
+- [x] Renewal-based quota tracking and forecast
 - Multiple interface monitoring
 - macOS support (if requested)
 - Config file (`~/.config/wifi-tracker/config.toml`)

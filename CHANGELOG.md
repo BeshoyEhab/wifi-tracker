@@ -14,6 +14,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   uppercase-`M`-for-months convention (so months are now written `3M`, not
   `3m`). Invalid values and zero counts are rejected with a clear error.
 
+## [0.3.0] - Unreleased
+
+### Added
+- `renew SSID [SIZE] [--days N] [--date WHEN]`: track a quota from the moment you
+  renew it, rather than by calendar month. Renewing again within an hour corrects
+  the cycle.
+- `remaining SSID SIZE`: enter what your provider shows. The difference from this
+  laptop's traffic teaches the tracker how much other devices use.
+- `quota [SSID] [--history]`: what is left, a run-out date range, a daily budget,
+  and past cycles. `today` also shows what is left.
+- Usage forecast that backtests three small models on your own history each week
+  and switches only when one is clearly better. No new dependencies.
+- Quota alerts at 80% and 100%, plus one warning per cycle if the quota is likely
+  to run out before the plan ends.
+- `export {daily,monthly,cycles} [SSID] [--output FILE]`: CSV export.
+
+### Changed
+- Daily totals are kept permanently, so `graph --range 12M` can fill up over time.
+  Only hourly and per-minute detail expires after 90 days. `cleanup --all` also
+  deletes old daily totals, which plain `cleanup` used to do.
+- Auto-kill also applies when the quota is used up, judged only by this laptop's
+  traffic and the readings you entered, never by the estimate for other devices.
+
 ## [0.2.1] - Unreleased
 
 After upgrading, run `wifi-tracker perapp install` again and restart the

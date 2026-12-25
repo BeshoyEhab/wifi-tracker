@@ -9,6 +9,7 @@ from . import perapp
 from .alert_manager import AlertManager
 from .config import Config
 from .notification_manager import Urgency, notifier
+from .quota import QuotaManager
 
 
 class AppManager:
@@ -20,6 +21,7 @@ class AppManager:
         self.display_manager = display_manager
         self._collector_prev: dict[str, dict[str, int]] | None = None
         self._kill_notified: set[tuple[str, str]] = set()
+        self._quota = QuotaManager(data_manager)
 
     def check_new_apps(self, ssid: str, known_apps: set[str]) -> None:
         """Alert when a new app first accesses the network."""
@@ -107,7 +109,7 @@ class AppManager:
             self.process_manager._log_error(f"Error checking high usage apps: {e}")
 
     def enforce_kill_list(self, ssid: str) -> list[str]:
-        """Kill apps listed with `kill-app --always` once the SSID's cap is reached.
+        """Kill apps listed with `kill-app --always` once the cap or quota is reached.
 
         Returns the names of apps that were killed.
         """
@@ -116,7 +118,8 @@ class AppManager:
         usage = AlertManager(self.data_manager, self.process_manager).get_current_period_usage(
             ssid, self.display_manager
         )
-        if limit <= 0 or usage < limit:
+        over_limit = limit > 0 and usage >= limit
+        if not over_limit and not self._quota.exhausted(ssid):
             self._kill_notified = {k for k in self._kill_notified if k[0] != ssid}
             return []
 

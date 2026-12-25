@@ -152,6 +152,25 @@ class DataManager:
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS quota_cycles (
+        id INTEGER PRIMARY KEY,
+        ssid TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        quota INTEGER NOT NULL,
+        plan_days INTEGER NOT NULL,
+        start_total INTEGER NOT NULL,
+        ended_at TEXT,
+        laptop_used INTEGER,
+        home_used INTEGER,
+        alerts TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS quota_readings (
+        cycle_id INTEGER NOT NULL,
+        ts TEXT NOT NULL,
+        remaining INTEGER NOT NULL,
+        laptop_total INTEGER NOT NULL
+    );
     """
 
     def _init_db(self) -> None:
@@ -1686,37 +1705,41 @@ class DataManager:
 
         return summary
 
-    def cleanup_old_data(self, days_to_keep: int = 30) -> int:
+    def cleanup_old_data(self, days_to_keep: int = 30, include_daily: bool = False) -> int:
         """
-        Clean up old daily data beyond specified days.
+        Remove per-minute and per-hour detail beyond the specified days.
+
+        Daily totals are small and feed long-range graphs and forecasts, so they
+        are kept unless include_daily is set.
 
         Args:
             days_to_keep (int, optional): Number of days to keep. Defaults to 30.
+            include_daily (bool, optional): Also delete the daily totals.
 
         Returns:
-            int: Number of day records removed.
+            int: Number of day records cleaned.
         """
         cutoff_date = datetime.now() - timedelta(days=days_to_keep)
         cutoff_str = cutoff_date.strftime("%Y-%m-%d")
 
         removed_count = 0
 
-        for _ssid, ssid_data in self.usage_data.items():
-            if "daily" in ssid_data:
-                dates_to_remove = []
-                for date in ssid_data["daily"]:
-                    if date < cutoff_str:
-                        dates_to_remove.append(date)
-
-                for date in dates_to_remove:
-                    del ssid_data["daily"][date]
-                    self._conn.execute("DELETE FROM daily WHERE ssid=? AND date=?", (_ssid, date))
-                    self._conn.execute("DELETE FROM hourly WHERE ssid=? AND date=?", (_ssid, date))
-                    self._conn.execute(
-                        "DELETE FROM minutely WHERE ssid=? AND date=?", (_ssid, date)
-                    )
-                    self._dirty_days.discard((_ssid, date))
-                    removed_count += 1
+        for ssid, ssid_data in self.usage_data.items():
+            daily = ssid_data.get("daily", {})
+            for date in [d for d in daily if d < cutoff_str]:
+                day = daily[date]
+                if not (include_daily or day.get("hourly") or day.get("minutely")):
+                    continue
+                self._conn.execute("DELETE FROM hourly WHERE ssid=? AND date=?", (ssid, date))
+                self._conn.execute("DELETE FROM minutely WHERE ssid=? AND date=?", (ssid, date))
+                if include_daily:
+                    del daily[date]
+                    self._conn.execute("DELETE FROM daily WHERE ssid=? AND date=?", (ssid, date))
+                    self._dirty_days.discard((ssid, date))
+                else:
+                    day["hourly"] = {}
+                    day["minutely"] = {}
+                removed_count += 1
 
         # Purge app-usage rows older than the retention window from the DB.
         self._conn.execute(
@@ -1757,7 +1780,7 @@ class DataManager:
             removed_count = self.cleanup_old_data(Config.CLEANUP_DAYS)
             if removed_count > 0:
                 print(
-                    f"🧹 Auto-cleanup: Removed {removed_count} old daily records (>{Config.CLEANUP_DAYS} days)"
+                    f"🧹 Auto-cleanup: Removed hourly detail from {removed_count} days (>{Config.CLEANUP_DAYS} days old)"
                 )
             self.save_data()  # Persist last_cleanup so cleanup runs at most daily
 

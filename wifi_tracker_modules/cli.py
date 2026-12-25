@@ -6,6 +6,7 @@ A comprehensive tool for monitoring WiFi usage with daemon support
 
 import argparse
 import contextlib
+import csv
 import functools
 import io
 import os
@@ -32,6 +33,7 @@ try:
     from .network_monitor import NetworkMonitor
     from .notification_manager import Urgency, notifier
     from .process_manager import ProcessManager
+    from .quota import Cycle, QuotaManager, QuotaStatus
 except ImportError as e:
     try:
         from wifi_tracker_modules import perapp
@@ -43,6 +45,7 @@ except ImportError as e:
         from wifi_tracker_modules.network_monitor import NetworkMonitor
         from wifi_tracker_modules.notification_manager import Urgency, notifier
         from wifi_tracker_modules.process_manager import ProcessManager
+        from wifi_tracker_modules.quota import Cycle, QuotaManager, QuotaStatus
     except ImportError:
         print(f"Error importing modules: {e}")
         print("Please ensure wifi_tracker_modules directory exists with all required modules.")
@@ -148,6 +151,8 @@ class WiFiTracker:
         self.alert_manager = AlertManager(self.data_manager, self.process_manager)
         self.app_manager = AppManager(self.data_manager, self.process_manager, self.display_manager)
 
+        self.quota = QuotaManager(self.data_manager)
+
         # Update interface from monitor if auto-detected
         if not self.interface:
             self.interface = self.monitor.interface
@@ -243,6 +248,7 @@ class WiFiTracker:
         last_save_time = time.time()
         last_app_check_time = 0.0
         last_new_app_check_time = 0.0
+        last_quota_check_time = 0.0
         notified_high_usage: set[tuple[str, str]] = set()
         known_apps: set[str] = set()
         last_daily_summary_hour = -1
@@ -285,6 +291,9 @@ class WiFiTracker:
                     last_save_time = current_time
                     if current_ssid:
                         self.app_manager.enforce_kill_list(current_ssid)
+                        if current_time - last_quota_check_time >= 60:
+                            last_quota_check_time = current_time
+                            self.quota.check_alerts(current_ssid)
 
                 self._interruptible_sleep(self.interval)
 
@@ -893,15 +902,213 @@ class WiFiTracker:
         return {"ok": True, "ssid": ssid, "usage_from": date_str}
 
     @json_flag
-    def cleanup_data(self, days: int = 30) -> dict:
-        """Clean up old data"""
-        removed_count = self.data_manager.cleanup_old_data(days)
+    def cleanup_data(self, days: int = 30, include_daily: bool = False) -> dict:
+        """Clean up old hourly detail, and daily totals when asked"""
+        removed_count = self.data_manager.cleanup_old_data(days, include_daily=include_daily)
         self.data_manager.save_data()  # Persist the last_cleanup timestamp
         if removed_count > 0:
-            print(f"✅ Cleaned up {removed_count} old daily records (older than {days} days)")
+            print(f"✅ Cleaned up {removed_count} old day records (older than {days} days)")
         else:
             print(f"ℹ️ No old data to clean up (older than {days} days)")
         return {"ok": True, "removed_records": removed_count, "days": days}
+
+    # --- Quota ---
+
+    @staticmethod
+    def _failure(message: str) -> dict:
+        print(f"❌ {message}")
+        return {"ok": False, "error": message}
+
+    @json_flag
+    def renew_quota(
+        self, ssid: str, size: str | None = None, days: int | None = None, when: str | None = None
+    ) -> dict:
+        """Start a new quota cycle at a renewal."""
+        quota = None
+        if size is not None:
+            quota = AlertManager.parse_size(size)
+            if quota is None:
+                return self._failure(f"Invalid size '{size}'. Use e.g. 140GB")
+        if days is not None and days < 1:
+            return self._failure("Plan days must be at least 1")
+        started_at = None
+        if when:
+            for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M"):
+                with contextlib.suppress(ValueError):
+                    started_at = datetime.strptime(when, fmt)
+            if started_at is None:
+                return self._failure(f"Invalid date '{when}'. Use YYYY-MM-DD or 'YYYY-MM-DD HH:MM'")
+        try:
+            result = self.quota.renew(ssid, quota, days, started_at)
+        except ValueError as e:
+            return self._failure(str(e))
+
+        cycle, fmt_bytes = result.cycle, self.display_manager.format_bytes
+        verb = "Corrected the cycle" if result.corrected else "New cycle"
+        print(
+            f"✓ {verb}: {fmt_bytes(cycle.quota)} on {ssid} from "
+            f"{cycle.started_at:%b %d %H:%M}, plan ends {cycle.plan_end:%b %d}"
+        )
+        if result.previous:
+            print(f"  Last cycle: {self._describe_cycle(result.previous)}")
+        return {"ok": True, "corrected": result.corrected, "cycle": self._cycle_dict(cycle)}
+
+    @json_flag
+    def set_remaining(self, ssid: str, size: str) -> dict:
+        """Record the remaining quota shown by the provider."""
+        remaining = AlertManager.parse_size(size)
+        if remaining is None:
+            return self._failure(f"Invalid size '{size}'. Use e.g. 85GB")
+        try:
+            self.quota.add_reading(ssid, remaining)
+        except ValueError as e:
+            return self._failure(str(e))
+        print(f"✓ {self.display_manager.format_bytes(remaining)} left on {ssid}")
+        status = self.quota.status(ssid)
+        if status and status.others_rate is None:
+            print("  Enter another in a day or more so other devices' use can be learned.")
+        return {"ok": True, "ssid": ssid, "remaining_bytes": remaining}
+
+    @json_flag
+    def quota_mode(self, ssid: str | None = None, history: bool = False) -> dict:
+        """Show what is left of the quota and when it will run out."""
+        if not ssid:
+            active = [c.ssid for c in self.quota.cycles() if c.ended_at is None]
+            connected = self.monitor.get_current_ssid()
+            ssid = connected if connected in active else (active[0] if len(active) == 1 else None)
+        status = self.quota.status(ssid) if ssid else None
+        if not ssid or status is None:
+            return self._failure("No quota set. Start with: wifi-tracker renew SSID 140GB")
+
+        if history:
+            cycles = self.quota.cycles(ssid)
+            print(f"\n{ssid}")
+            for cycle in cycles:
+                print(f"  {cycle.started_at:%Y-%m-%d}  {self._describe_cycle(cycle)}")
+            print()
+            return {"ok": True, "ssid": ssid, "cycles": [self._cycle_dict(c) for c in cycles]}
+
+        self._print_quota(ssid, status)
+        return {
+            "ok": True,
+            "ssid": ssid,
+            "quota_bytes": status.cycle.quota,
+            "left_bytes": status.left,
+            "used_percent": round(status.used_percent, 1),
+            "laptop_bytes_per_day": int(status.laptop_rate),
+            "other_devices_bytes_per_day": (
+                None if status.others_rate is None else int(status.others_rate)
+            ),
+            "run_out": status.run_out,
+            "run_out_early": status.run_out_early,
+            "run_out_late": status.run_out_late,
+            "plan_end": status.plan_end,
+            "plan_ended": status.plan_ended,
+            "daily_budget_bytes": (
+                None if status.daily_budget is None else int(status.daily_budget)
+            ),
+            "last_reading": status.last_reading,
+            "model": status.model,
+        }
+
+    def _print_quota(self, ssid: str, status: QuotaStatus) -> None:
+        size = self.display_manager.format_bytes
+        learned = status.others_rate is not None
+        about = "about " if learned else ""
+        print(f"\n{ssid}: {about}{size(status.left)} of {size(status.cycle.quota)} left")
+        others = f"~{size(int(status.others_rate or 0))}/day" if learned else "not known yet"
+        print(f"  This laptop    {size(int(status.laptop_rate))}/day")
+        print(f"  Other devices  {others}")
+
+        if status.left <= 0:
+            print("  Runs out       used up")
+        elif status.run_out is None or status.run_out_early is None:
+            print("  Runs out       not enough history yet")
+        else:
+            early = f"{status.run_out_early:%b %d}"
+            late = f"{status.run_out_late:%b %d}" if status.run_out_late else "later"
+            print(f"  Runs out       {early if early == late else f'{early} – {late}'}")
+        print(f"  Plan ends      {status.plan_end:%b %d}")
+        if status.daily_budget is not None and status.left > 0:
+            print(f"  To last        {size(int(status.daily_budget))}/day for everyone")
+
+        if status.plan_ended:
+            print(f"\n  The plan period has ended. After renewing: wifi-tracker renew '{ssid}'")
+        elif not learned:
+            print("\n  This only counts this laptop. Enter what your provider shows, now and")
+            print(f"  again in a few days: wifi-tracker remaining '{ssid}' 85GB")
+        print()
+
+    def _describe_cycle(self, cycle: Cycle) -> str:
+        size = self.display_manager.format_bytes
+        if cycle.ended_at is None:
+            return f"{size(cycle.quota)} quota, current"
+        days = (cycle.ended_at - cycle.started_at).total_seconds() / 86400
+        if cycle.home_used is None:
+            used = f"{size(cycle.laptop_used or 0)} by this laptop"
+        else:
+            used = f"about {size(cycle.home_used)}"
+        return f"{used} of {size(cycle.quota)} in {days:.0f} days"
+
+    @staticmethod
+    def _cycle_dict(cycle: Cycle) -> dict:
+        return {
+            "network": cycle.ssid,
+            "started_at": cycle.started_at.isoformat(timespec="minutes"),
+            "ended_at": cycle.ended_at.isoformat(timespec="minutes") if cycle.ended_at else None,
+            "plan_days": cycle.plan_days,
+            "quota_bytes": cycle.quota,
+            "laptop_bytes": cycle.laptop_used,
+            "home_bytes": cycle.home_used,
+        }
+
+    @json_flag
+    def export_mode(self, kind: str, ssid: str | None = None, output: str | None = None) -> dict:
+        """Export daily totals, monthly totals or quota cycles as CSV."""
+        rows: list[dict] = []
+        if kind == "cycles":
+            fields = [
+                "network",
+                "started_at",
+                "ended_at",
+                "plan_days",
+                "quota_bytes",
+                "laptop_bytes",
+                "home_bytes",
+            ]
+            rows = [self._cycle_dict(c) for c in self.quota.cycles(ssid)]
+        else:
+            period = "month" if kind == "monthly" else "date"
+            fields = ["network", period, "download_bytes", "upload_bytes", "total_bytes"]
+            for name, data in sorted(self.data_manager.usage_data.items()):
+                if ssid and name != ssid:
+                    continue
+                sums: dict[str, list[int]] = {}
+                for day, record in data.get("daily", {}).items():
+                    entry = sums.setdefault(day[:7] if kind == "monthly" else day, [0, 0])
+                    entry[0] += record.get("rx", 0)
+                    entry[1] += record.get("tx", 0)
+                for key, (rx, tx) in sorted(sums.items()):
+                    values = (name, key, rx, tx, rx + tx)
+                    rows.append(dict(zip(fields, values, strict=True)))
+
+        if output:
+            try:
+                with open(output, "x", newline="") as f:
+                    writer = csv.DictWriter(f, fields)
+                    writer.writeheader()
+                    writer.writerows(rows)
+            except FileExistsError:
+                return self._failure(f"{output} already exists; choose another name")
+            except OSError as e:
+                return self._failure(f"Could not write {output}: {e.strerror}")
+            print(f"✓ Exported {len(rows)} rows to {output}")
+            return {"ok": True, "count": len(rows), "output": output}
+
+        writer = csv.DictWriter(sys.stdout, fields, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+        return {"ok": True, "count": len(rows), "rows": rows}
 
     @json_flag
     def backup_mode(self) -> dict:
@@ -1073,6 +1280,13 @@ class WiFiTracker:
             range_label=label,
             limit_usage=limit_usage,
         )
+        quota_text = ""
+        quota = self.quota.status(current_ssid)
+        if quota:
+            about = "~" if quota.others_rate is not None else ""
+            quota_text = f"{about}{self.display_manager.format_bytes(quota.left)} left"
+            payload["quota_left_bytes"] = quota.left
+            payload["quota_bytes"] = quota.cycle.quota
         self.display_manager.print_quick_status(
             current_ssid,
             window_usage,
@@ -1083,6 +1297,7 @@ class WiFiTracker:
             top_app,
             label,
             limit_usage=limit_usage,
+            quota_text=quota_text,
         )
         return payload
 
@@ -1406,6 +1621,11 @@ def main():
     usage-from          Set custom usage start date
     alert               Configure high-usage alerts
 
+  QUOTA
+    renew               Start a new quota cycle when you renew your plan
+    remaining           Enter the remaining quota your provider shows
+    quota               Show what is left and when it will run out
+
   SECURITY
     trust-gateway       Trust a gateway (MITM protection)
     trusted-gateways    List trusted gateways
@@ -1420,7 +1640,8 @@ def main():
 
   MANAGEMENT
     stop                Stop the daemon
-    cleanup             Clean old data
+    cleanup             Clean old hourly detail (daily totals are kept)
+    export              Export daily, monthly or cycle totals as CSV
     backup              Backup database to a timestamped .bak file
     install-service     Install systemd service
     remove-service      Remove systemd service
@@ -1436,6 +1657,9 @@ def main():
     wifi-tracker daemon                         Start monitoring
     wifi-tracker limit HomeWiFi 5GB monthly     Set 5GB monthly cap
     wifi-tracker alert 2GB 1h                   Alert on 2GB/hour
+    wifi-tracker renew HomeWiFi 140GB           Plan renewed just now
+    wifi-tracker remaining HomeWiFi 85GB        Provider says 85GB left
+    wifi-tracker export monthly -o usage.csv    Monthly totals as CSV
     wifi-tracker graph --range 1h               Last hour per minute
     wifi-tracker graph --range 14d              Last 14 days
     wifi-tracker status --range 2w              Last 2 weeks stats
@@ -1525,6 +1749,21 @@ def main():
     alert_p = subparsers.add_parser("alert", help="Configure high-usage alerts")
     alert_p.add_argument("args", nargs="*", help="show | <threshold> <window> (e.g. 2GB 1h)")
 
+    # ── Quota ───────────────────────────────────────────────────
+    renew_p = subparsers.add_parser("renew", help="Start a new quota cycle")
+    renew_p.add_argument("ssid", help="Network SSID")
+    renew_p.add_argument("size", nargs="?", help="Quota, e.g. 140GB (default: same as last)")
+    renew_p.add_argument("--days", type=int, help="Plan length in days (default: last, or 30)")
+    renew_p.add_argument("--date", help="When you renewed, if not now: YYYY-MM-DD ['HH:MM']")
+
+    remaining_p = subparsers.add_parser("remaining", help="Enter the provider's remaining quota")
+    remaining_p.add_argument("ssid", help="Network SSID")
+    remaining_p.add_argument("size", help="Remaining quota, e.g. 85GB")
+
+    quota_p = subparsers.add_parser("quota", help="Show quota left and run-out forecast")
+    quota_p.add_argument("ssid", nargs="?", help="Network SSID (omit for current)")
+    quota_p.add_argument("--history", action="store_true", help="List past cycles")
+
     # ── Security ────────────────────────────────────────────────
     trust_gw_p = subparsers.add_parser("trust-gateway", help="Trust a gateway (MITM protection)")
     trust_gw_p.add_argument("ssid", help="Network SSID")
@@ -1577,6 +1816,14 @@ def main():
     cleanup_p.add_argument(
         "days", nargs="?", type=int, default=90, help="Days to keep (default: 90)"
     )
+    cleanup_p.add_argument(
+        "--all", action="store_true", help="Also delete daily totals older than that"
+    )
+
+    export_p = subparsers.add_parser("export", help="Export totals as CSV")
+    export_p.add_argument("kind", choices=["daily", "monthly", "cycles"], help="What to export")
+    export_p.add_argument("ssid", nargs="?", help="Network SSID (omit for all)")
+    export_p.add_argument("--output", "-o", help="File to create (default: print)")
 
     subparsers.add_parser("backup", help="Backup database to a timestamped .bak file")
 
@@ -1678,7 +1925,18 @@ def main():
         elif command == "usage-from":
             tracker.set_usage_from(args.ssid, args.date)
         elif command == "cleanup":
-            tracker.cleanup_data(args.days)
+            if args.all:
+                tracker.cleanup_data(args.days, include_daily=True)
+            else:
+                tracker.cleanup_data(args.days)
+        elif command == "renew":
+            tracker.renew_quota(args.ssid, args.size, args.days, args.date)
+        elif command == "remaining":
+            tracker.set_remaining(args.ssid, args.size)
+        elif command == "quota":
+            tracker.quota_mode(args.ssid, args.history)
+        elif command == "export":
+            tracker.export_mode(args.kind, args.ssid, args.output)
         elif command == "backup":
             tracker.backup_mode()
         elif command == "alert":
@@ -1735,6 +1993,10 @@ _ALL_COMMANDS = [
     "remove-limit",
     "usage-from",
     "alert",
+    "renew",
+    "remaining",
+    "quota",
+    "export",
     "trust-gateway",
     "trusted-gateways",
     "mark-safe",
@@ -1761,6 +2023,10 @@ _COMMAND_FLAGS = {
     "daemon": ["--interface", "--interval"],
     "watch": ["--interface", "--interval"],
     "perapp": ["--interface"],
+    "renew": ["--days", "--date"],
+    "quota": ["--history"],
+    "cleanup": ["--all"],
+    "export": ["--output"],
 }
 
 _GLOBAL_FLAGS = ["--interface", "-i", "--interval", "--quiet", "-q", "--json", "-j", "--version"]
@@ -1841,7 +2107,16 @@ def _complete_today_flags(ctx: _CompletionContext) -> bool:
     return True
 
 
-@_completer("limit", "remove-limit", "usage-from", "mark-safe", "kill-app", "trust-gateway")
+@_completer(
+    "limit",
+    "remove-limit",
+    "usage-from",
+    "mark-safe",
+    "kill-app",
+    "trust-gateway",
+    "renew",
+    "remaining",
+)
 def _complete_ssid_arg(ctx: _CompletionContext) -> bool:
     if ctx.argc != 1:
         return False
@@ -1851,7 +2126,7 @@ def _complete_ssid_arg(ctx: _CompletionContext) -> bool:
     return True
 
 
-@_completer("safe-apps", "kill-list", "trusted-gateways")
+@_completer("safe-apps", "kill-list", "trusted-gateways", "quota")
 def _complete_optional_ssid_arg(ctx: _CompletionContext) -> bool:
     if ctx.argc != 1:
         return False
@@ -1916,6 +2191,13 @@ def _complete_perapp_arg(ctx: _CompletionContext) -> bool:
     for sub in ["install", "remove", "status"]:
         if sub.startswith(ctx.cur):
             ctx.suggestions.append(sub)
+    return True
+
+
+@_completer("export")
+def _complete_export_arg(ctx: _CompletionContext) -> bool:
+    options = {1: ["daily", "monthly", "cycles"], 2: ctx.networks}.get(ctx.argc, [])
+    ctx.suggestions.extend(o for o in options if o.lower().startswith(ctx.cur))
     return True
 
 

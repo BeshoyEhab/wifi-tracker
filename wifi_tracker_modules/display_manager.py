@@ -715,6 +715,7 @@ class DisplayManager:
         top_app: str = "",
         range_label: str = "Today",
         limit_usage: int | None = None,
+        quota_text: str = "",
     ) -> None:
         """Print a compact one-line status.
 
@@ -734,6 +735,8 @@ class DisplayManager:
             usage_for_limit = today_usage if limit_usage is None else limit_usage
             pct = (usage_for_limit / limit) * 100
             parts.append(f"Limit: {pct:.0f}%")
+        if quota_text:
+            parts.append(f"Quota: {quota_text}")
         if top_app:
             parts.append(f"Top: {top_app}")
 
