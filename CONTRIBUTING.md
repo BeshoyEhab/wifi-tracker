@@ -93,6 +93,18 @@ changes are in `docs/superpowers/`.
 - Write a clear description of what changed and why
 - Reference any related issues
 
+## Releasing
+
+1. Set the version in `pyproject.toml` and `wifi_tracker_modules/__init__.py`, run
+   `uv lock`, and date the changelog entry.
+2. Commit, push, and wait for CI to pass.
+3. Tag it: `git tag -a v1.2.3 -m "v1.2.3"` and `git push origin v1.2.3`.
+4. Publish a GitHub release for the tag. `.github/workflows/publish.yml` then tests,
+   builds and uploads to PyPI. A version can never be uploaded twice.
+
+One-time PyPI setup (trusted publisher): project `wifi-tracker`, owner `BeshoyEhab`,
+repository `wifi-tracker`, workflow `publish.yml`, environment `pypi`.
+
 ## Reporting Issues
 
 Open an issue on GitHub with:

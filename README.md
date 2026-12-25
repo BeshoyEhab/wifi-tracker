@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/BeshoyEhab/wifi-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/BeshoyEhab/wifi-tracker/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/BeshoyEhab/wifi-tracker/blob/master/LICENSE.md)
 
 Monitor WiFi usage with live rates, data caps, per-app tracking, rogue gateway detection, and daemon mode.
 
-![Demo](demo.gif)
+![Demo](https://raw.githubusercontent.com/BeshoyEhab/wifi-tracker/master/demo.gif)
 
 ## Features
 
@@ -29,9 +29,9 @@ Monitor WiFi usage with live rates, data caps, per-app tracking, rogue gateway d
 
 ## Documentation
 
-- [Quota guide](docs/QUOTA.md) — renewable and shared plans, forecasts, alerts
-- [Troubleshooting](docs/TROUBLESHOOTING.md) — upgrading, backups, common questions
-- [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- [Quota guide](https://github.com/BeshoyEhab/wifi-tracker/blob/master/docs/QUOTA.md) — renewable and shared plans, forecasts, alerts
+- [Troubleshooting](https://github.com/BeshoyEhab/wifi-tracker/blob/master/docs/TROUBLESHOOTING.md) — upgrading, backups, common questions
+- [Changelog](https://github.com/BeshoyEhab/wifi-tracker/blob/master/CHANGELOG.md) · [Roadmap](https://github.com/BeshoyEhab/wifi-tracker/blob/master/ROADMAP.md) · [Contributing](https://github.com/BeshoyEhab/wifi-tracker/blob/master/CONTRIBUTING.md) · [Security](https://github.com/BeshoyEhab/wifi-tracker/blob/master/SECURITY.md)
 
 ## Installation
 
@@ -168,7 +168,7 @@ home used since the last one; subtracting this machine's traffic gives the other
 devices' daily rate. One or two readings a week are enough. This machine's own
 usage is forecast by whichever of three small models best predicts your history.
 
-See the [quota guide](docs/QUOTA.md) for setup, examples and how it works.
+See the [quota guide](https://github.com/BeshoyEhab/wifi-tracker/blob/master/docs/QUOTA.md) for setup, examples and how it works.
 
 ### Security
 
@@ -512,8 +512,8 @@ never touch your real data.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, linting, and PR guidelines.
+See [CONTRIBUTING.md](https://github.com/BeshoyEhab/wifi-tracker/blob/master/CONTRIBUTING.md) for development setup, linting, and PR guidelines.
 
 ## License
 
-[MIT](LICENSE.md) — Copyright (c) 2025 Bishoy Ehab
+[MIT](https://github.com/BeshoyEhab/wifi-tracker/blob/master/LICENSE.md) — Copyright (c) 2025 Bishoy Ehab
