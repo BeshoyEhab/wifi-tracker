@@ -3,6 +3,7 @@ Alert Manager Module for WiFi Tracker
 Handles data limit checking, high-usage alerts, and daily summaries.
 """
 
+import contextlib
 from datetime import datetime, timedelta
 
 from .notification_manager import Urgency, notifier
@@ -51,9 +52,14 @@ class AlertManager:
         """Get current usage based on limit interval."""
         if ssid not in self.data_manager.limits_data:
             return 0
-        interval = self.data_manager.limits_data[ssid].get("interval", "monthly")
+        limit_info = self.data_manager.limits_data[ssid]
+        interval = limit_info.get("interval", "monthly")
         ssid_data = self.data_manager.usage_data.get(ssid, {})
-        return display_manager._calculate_period_usage(ssid_data, interval)
+        start_date = None
+        if limit_info.get("usage_from"):
+            with contextlib.suppress(ValueError, TypeError):
+                start_date = datetime.strptime(limit_info["usage_from"], "%Y-%m-%d")
+        return display_manager._calculate_period_usage(ssid_data, interval, start_date)
 
     def send_daily_summary(self, ssid: str, display_manager) -> None:
         """Send a daily usage summary notification."""

@@ -5,10 +5,12 @@ Handles data persistence, validation, and management
 
 import contextlib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import sys
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -513,16 +515,44 @@ class DataManager:
         Returns:
             Dict[str, Any]: The loaded limits data.
         """
-        self.limits_data = {}
+        self.limits_data = self._read_limits()
+        return self.limits_data
+
+    def _read_limits(self) -> dict[str, Any]:
+        """Read limits from the database (empty when missing or corrupt)."""
         row = self._conn.execute("SELECT value FROM meta WHERE key='limits'").fetchone()
         if row:
             try:
                 limits = json.loads(row[0])
                 if isinstance(limits, dict):
-                    self.limits_data = limits
+                    return limits
             except (ValueError, TypeError):
                 pass
-        return self.limits_data
+        return {}
+
+    def refresh_limits(self) -> None:
+        """Adopt limit edits made by other processes (keeps the copy on failure)."""
+        with contextlib.suppress(sqlite3.Error):
+            self.limits_data = self._read_limits()
+
+    def _edit_limits(self, edit: Callable[[dict[str, Any]], None]) -> None:
+        """Apply an edit to the stored limits in one read-modify-write transaction.
+
+        The daemon's copy can be stale, so writing it back wholesale would undo
+        limits the CLI has just set or removed.
+        """
+        try:
+            with self._write_transaction():
+                limits = self._read_limits()
+                edit(limits)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('limits', ?)",
+                    (json.dumps(limits),),
+                )
+            self.limits_data = limits
+        except (sqlite3.Error, OSError) as e:
+            print(f"Error saving limits: {e}")
+            edit(self.limits_data)
 
     def save_data(self) -> bool:
         """
@@ -635,24 +665,6 @@ class DataManager:
             (json.dumps(self._metadata),),
         )
         return True
-
-    def save_limits(self) -> bool:
-        """
-        Save limits data to the database.
-
-        Returns:
-            bool: True if save was successful, False otherwise.
-        """
-        try:
-            with self._write_transaction():
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES('limits', ?)",
-                    (json.dumps(self.limits_data),),
-                )
-            return True
-        except (sqlite3.Error, OSError) as e:
-            print(f"Error saving limits: {e}")
-            return False
 
     def backup(self, destination: Path | None = None) -> Path:
         """
@@ -914,7 +926,7 @@ class DataManager:
         killed = 0
         for proc in _psutil.process_iter(["pid", "name"]):
             try:
-                if proc.info["name"] == app_name:
+                if proc.info["name"] == app_name and proc.info["pid"] != os.getpid():
                     proc.kill()
                     killed += 1
             except (_psutil.NoSuchProcess, _psutil.AccessDenied):
@@ -1758,9 +1770,19 @@ class DataManager:
             key (str): The status key (e.g., 'notified_80').
             value (Any): The value to set.
         """
-        if ssid in self.limits_data:
-            self.limits_data[ssid][key] = value
-            self.save_limits()
+        cached = self.limits_data.get(ssid)
+        if cached is None:
+            return
+        basis = tuple(cached.get(k) for k in ("limit", "interval", "usage_from"))
+
+        def edit(limits: dict[str, Any]) -> None:
+            info = limits.get(ssid)
+            # The status was computed from the cached limit; it says nothing
+            # about one that has since been changed or removed.
+            if info and basis == tuple(info.get(k) for k in ("limit", "interval", "usage_from")):
+                info[key] = value
+
+        self._edit_limits(edit)
 
     def set_limit(
         self,
@@ -1778,25 +1800,15 @@ class DataManager:
             interval (str, optional): Interval ('daily', 'weekly', 'monthly'). Defaults to 'monthly'.
             usage_from (str, optional): Custom start date for usage calculation (YYYY-MM-DD).
         """
-        if ssid in self.limits_data:
-            self.limits_data[ssid]["limit"] = limit_bytes
-            self.limits_data[ssid]["interval"] = interval
+
+        def edit(limits: dict[str, Any]) -> None:
+            info = limits.setdefault(ssid, {"created": datetime.now().isoformat()})
             # Reset notification flags when limit changes
-            self.limits_data[ssid]["notified_80"] = False
-            self.limits_data[ssid]["notified_100"] = False
+            info.update(limit=limit_bytes, interval=interval, notified_80=False, notified_100=False)
             if usage_from:
-                self.limits_data[ssid]["usage_from"] = usage_from
-        else:
-            self.limits_data[ssid] = {
-                "limit": limit_bytes,
-                "interval": interval,
-                "created": datetime.now().isoformat(),
-                "notified_80": False,
-                "notified_100": False,
-            }
-            if usage_from:
-                self.limits_data[ssid]["usage_from"] = usage_from
-        self.save_limits()
+                info["usage_from"] = usage_from
+
+        self._edit_limits(edit)
 
     def get_limit(self, ssid: str) -> dict[str, Any] | None:
         """
@@ -1820,18 +1832,21 @@ class DataManager:
             ssid (str): SSID to set the start date for.
             usage_from (str): Start date (YYYY-MM-DD).
         """
-        if ssid in self.limits_data:
-            self.limits_data[ssid]["usage_from"] = usage_from
-        else:
-            self.limits_data[ssid] = {
-                "limit": 0,
-                "interval": "monthly",
-                "created": datetime.now().isoformat(),
-                "notified_80": False,
-                "notified_100": False,
-                "usage_from": usage_from,
-            }
-        self.save_limits()
+
+        def edit(limits: dict[str, Any]) -> None:
+            info = limits.setdefault(
+                ssid,
+                {
+                    "limit": 0,
+                    "interval": "monthly",
+                    "created": datetime.now().isoformat(),
+                    "notified_80": False,
+                    "notified_100": False,
+                },
+            )
+            info["usage_from"] = usage_from
+
+        self._edit_limits(edit)
 
     def remove_limit(self, ssid: str) -> bool:
         """
@@ -1843,8 +1858,11 @@ class DataManager:
         Returns:
             bool: True if limit was removed, False if not found.
         """
-        if ssid in self.limits_data:
-            del self.limits_data[ssid]
-            self.save_limits()
-            return True
-        return False
+        removed = False
+
+        def edit(limits: dict[str, Any]) -> None:
+            nonlocal removed
+            removed = limits.pop(ssid, None) is not None
+
+        self._edit_limits(edit)
+        return removed

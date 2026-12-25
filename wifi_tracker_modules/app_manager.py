@@ -19,6 +19,7 @@ class AppManager:
         self.process_manager = process_manager
         self.display_manager = display_manager
         self._collector_prev: dict[str, dict[str, int]] | None = None
+        self._kill_notified: set[tuple[str, str]] = set()
 
     def check_new_apps(self, ssid: str, known_apps: set[str]) -> None:
         """Alert when a new app first accesses the network."""
@@ -40,7 +41,7 @@ class AppManager:
     def check_high_usage_apps(
         self,
         ssid: str,
-        notified: set[str],
+        notified: set[tuple[str, str]],
         real_rx_delta: int | None = None,
         real_tx_delta: int | None = None,
     ) -> None:
@@ -80,13 +81,21 @@ class AppManager:
                     )
 
             high_apps = self.data_manager.get_high_usage_apps(ssid, threshold, window)
+            # Re-arm alerts for apps that dropped back below the threshold.
+            high_names = {app["name"] for app in high_apps}
+            notified -= {k for k in notified if k[0] == ssid and k[1] not in high_names}
             for app in high_apps:
                 name = app["name"]
                 total = app["total_bytes"]
-                if self.data_manager.is_safe_app(ssid, name):
-                    continue
-                if name not in notified:
-                    notified.add(name)
+                if (ssid, name) not in notified:
+                    if self.data_manager.is_safe_app(ssid, name):
+                        permanent = self.data_manager.usage_data[ssid].get("safe_apps", [])
+                        if name not in permanent:
+                            # One-time pass: covers this alert, then is used up.
+                            self.data_manager.consume_safe_onetime(ssid, name)
+                            notified.add((ssid, name))
+                        continue
+                    notified.add((ssid, name))
                     total_str = self.display_manager.format_bytes(total)
                     notifier.send_notification(
                         "High App Usage",
@@ -96,6 +105,35 @@ class AppManager:
                     )
         except Exception as e:
             self.process_manager._log_error(f"Error checking high usage apps: {e}")
+
+    def enforce_kill_list(self, ssid: str) -> list[str]:
+        """Kill apps listed with `kill-app --always` once the SSID's cap is reached.
+
+        Returns the names of apps that were killed.
+        """
+        self.data_manager.refresh_limits()  # never act on a cap the user just raised
+        limit = self.data_manager.limits_data.get(ssid, {}).get("limit", 0)
+        usage = AlertManager(self.data_manager, self.process_manager).get_current_period_usage(
+            ssid, self.display_manager
+        )
+        if limit <= 0 or usage < limit:
+            self._kill_notified = {k for k in self._kill_notified if k[0] != ssid}
+            return []
+
+        killed = []
+        for name in self.data_manager.usage_data.get(ssid, {}).get("kill_apps", []):
+            if self.data_manager.is_safe_app(ssid, name) or not self.data_manager.kill_app(name):
+                continue
+            killed.append(name)
+            self.process_manager._log_info(f"Auto-killed '{name}': data limit reached on {ssid}")
+            if (ssid, name) not in self._kill_notified:
+                self._kill_notified.add((ssid, name))
+                notifier.send_notification(
+                    "App Stopped",
+                    f"'{name}' was stopped: data limit reached on {ssid}.",
+                    Urgency.NORMAL,
+                )
+        return killed
 
     def _record_from_collector(self, ssid: str, now: datetime) -> bool:
         """
@@ -117,9 +155,9 @@ class AppManager:
         for name, cur in apps.items():
             sent = cur.get("sent", 0)
             recv = cur.get("recv", 0)
-            if not prev or name not in prev:
-                continue
-            prev_app = prev[name]
+            if prev is None:
+                continue  # First snapshot is only a baseline.
+            prev_app = prev.get(name, {})
             prev_sent = prev_app.get("sent", 0)
             prev_recv = prev_app.get("recv", 0)
             if sent < prev_sent or recv < prev_recv:

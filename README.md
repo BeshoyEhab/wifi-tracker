@@ -152,7 +152,7 @@ graph  → g
 | `unblock-gateway SSID IP` | Remove a blocked gateway |
 | `mark-safe SSID APP [--always]` | Suppress alerts/kills for an app (once or permanently) |
 | `safe-apps [SSID]` | List apps marked safe |
-| `kill-app SSID APP [--always]` | Kill an app immediately and optionally auto-kill on future limit breaches |
+| `kill-app SSID APP [--always]` | Kill an app immediately; with `--always`, also auto-kill it whenever the SSID's data limit is reached |
 | `kill-list [SSID]` | List apps set for auto-kill |
 
 ### Management
@@ -342,9 +342,9 @@ The gateway is identified by **IP** (not MAC), since MACs can change due to ISP 
 ### App Safe / Kill Lists
 
 - `mark-safe --always` — permanently suppress alerts and auto-kill for an app on a given SSID
-- `mark-safe` (without `--always`) — one-time pass (consumed on next match)
-- `kill-app --always` — auto-kill the app whenever the limit is exceeded on that SSID
-- `kill-app` (without `--always`) — kill once on first limit breach
+- `mark-safe` (without `--always`) — one-time pass (used up by the next alert it suppresses)
+- `kill-app --always` — kill now, and have the daemon kill it whenever the data limit is reached on that SSID (apps marked safe are never killed)
+- `kill-app` (without `--always`) — kill now only
 
 ## Shell Completions
 
@@ -449,7 +449,7 @@ uv run pytest tests/
 uv run coverage run -m pytest tests/ && uv run coverage report
 ```
 
-Current test coverage (~68%): `DataManager` (storage CRUD, limits, gateways, app
+Current test coverage (~64%): `DataManager` (storage CRUD, limits, gateways, app
 lists, app scaling), `NetworkMonitor` (interface detection, SSID, rates, gateway
 lookup), `perapp`/`perapp_collector` (snapshot parsing, conntrack parsing, service
 management), `cli.py` (command handlers + subcommand dispatch + completion engine),

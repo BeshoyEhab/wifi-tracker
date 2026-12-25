@@ -110,7 +110,10 @@ def parse_proc_net(path, is_v6=False):
 
 
 def read_flows():
-    """Read all conntrack flows. Returns a list of (proto, tuple0, tuple1)."""
+    """Read all conntrack flows as a list of (proto, tuple0, tuple1).
+
+    Returns None when the table is unreadable, which is not the same as empty.
+    """
     flows = []
     try:
         with open(CONNTRACK_FILE) as f:
@@ -120,8 +123,8 @@ def read_flows():
                     flows.append(parsed)
                     if len(flows) >= SAMPLE_LIMIT:
                         break
-    except (FileNotFoundError, OSError):
-        pass
+    except OSError:
+        return None
     return flows
 
 
@@ -258,6 +261,7 @@ class Collector:
         self.interface = interface or detect_interface()
         self.interval = interval
         self.prev_flow = {}
+        self._baselined = False
         self.app_cum = {}
         self.history = {}
         self._load_history()
@@ -293,6 +297,10 @@ class Collector:
 
     def sample(self):
         flows = read_flows()
+        if flows is None:
+            # Keep prev_flow: dropping it would make every open connection look
+            # new next time and count its whole history again.
+            return
         sockets = read_sockets()
         index = build_socket_index(sockets)
         pid_map = build_pid_map()
@@ -313,16 +321,23 @@ class Collector:
                 continue
             current_keys.add(key)
             prev = self.prev_flow.get(key)
-            if prev is None:
-                self.prev_flow[key] = cur
-                continue
-            d0 = max(0, cur[0] - prev[0])
-            d1 = max(0, cur[1] - prev[1])
             self.prev_flow[key] = cur
+            if prev is None:
+                if not self._baselined:
+                    # Open before the collector started: earlier traffic
+                    # must not be attributed to now.
+                    continue
+                prev = (0, 0)
+            elif cur[0] < prev[0] or cur[1] < prev[1]:
+                # Same ports reused by a new connection.
+                prev = (0, 0)
+            d0 = cur[0] - prev[0]
+            d1 = cur[1] - prev[1]
             if d0 or d1:
                 deltas.append((proto, t0, t1, d0, d1))
 
         self.prev_flow = {k: v for k, v in self.prev_flow.items() if k in current_keys}
+        self._baselined = True
 
         for proto, t0, t1, d0, d1 in deltas:
             match = flow_to_socket(proto, t0, t1, index)

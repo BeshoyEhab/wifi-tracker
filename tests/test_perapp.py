@@ -454,10 +454,14 @@ class TestCollectorHistoryPersistence(unittest.TestCase):
             collector.sample()
             collector.write_history()
 
+            def next_day_delta():
+                line = TCP_FLOW.replace("bytes=1234", "bytes=3234").replace(
+                    "bytes=67890", "bytes=87890"
+                )
+                return [pc.parse_conntrack_line(line)]
+
             FakeDate.current = "2026-08-05"
-            pc.read_flows = baseline
-            collector.sample()
-            pc.read_flows = delta
+            pc.read_flows = next_day_delta
             collector.sample()
             collector.write_history()
         finally:

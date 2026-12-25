@@ -465,7 +465,7 @@ class TestJsonOutput(WiFiTrackerBase):
 class TestUsageFromPreservesLimit(WiFiTrackerBase):
     def test_existing_limit_survives_usage_from(self):
         self.tracker.data_manager.set_limit("TestWiFi", 5 * 1024**3, "monthly")
-        self.tracker.data_manager.limits_data["TestWiFi"]["notified_80"] = True
+        self.tracker.data_manager.update_limit_status("TestWiFi", "notified_80", True)
         out = self.capture(self.tracker.set_usage_from, "TestWiFi", "2weeks")
         self.assertIn("✅", out)
         limits = self.tracker.data_manager.limits_data["TestWiFi"]

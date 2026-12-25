@@ -1,6 +1,6 @@
 [project]
 name = "wifi-tracker"
-version = "0.2.0"
+version = "0.2.1"
 description = "Enhanced WiFi Usage Tracker"
 readme = "README.md"
 requires-python = ">=3.12"

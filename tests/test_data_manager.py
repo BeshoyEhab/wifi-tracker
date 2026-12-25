@@ -429,7 +429,7 @@ class TestDataIntegrity(unittest.TestCase):
     def test_set_usage_from_preserves_existing_cap(self):
         dm = DataManager(str(self.data_file), str(self.limits_file))
         dm.set_limit("Home", 5 * 1024**3, "monthly")
-        dm.limits_data["Home"]["notified_80"] = True
+        dm.update_limit_status("Home", "notified_80", True)
         dm.set_usage_from("Home", "2026-01-01")
         limits = dm.limits_data["Home"]
         self.assertEqual(limits["limit"], 5 * 1024**3)

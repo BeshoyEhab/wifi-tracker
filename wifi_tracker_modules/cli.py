@@ -9,8 +9,10 @@ import contextlib
 import functools
 import io
 import os
+import queue
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -129,6 +131,11 @@ class WiFiTracker:
         self.start_time = datetime.now()
         self.last_ssid: str | None = None
         self._gateway_prompted: set[tuple[str, str]] = set()
+        self._gateway_threads: list[threading.Thread] = []
+        # (ssid, ip, mac, vendor, choice) from prompt threads
+        self._gateway_answers: queue.SimpleQueue[tuple[str, str, str | None, str | None, str]] = (
+            queue.SimpleQueue()
+        )
         self._last_app_check_rx: int | None = None
         self._last_app_check_tx: int | None = None
         self._json_output = False
@@ -236,7 +243,7 @@ class WiFiTracker:
         last_save_time = time.time()
         last_app_check_time = 0.0
         last_new_app_check_time = 0.0
-        notified_high_usage: set[str] = set()
+        notified_high_usage: set[tuple[str, str]] = set()
         known_apps: set[str] = set()
         last_daily_summary_hour = -1
 
@@ -274,7 +281,10 @@ class WiFiTracker:
                 current_time = time.time()
                 if current_time - last_save_time >= save_interval:
                     self.data_manager.save_data()
+                    self.data_manager.refresh_limits()
                     last_save_time = current_time
+                    if current_ssid:
+                        self.app_manager.enforce_kill_list(current_ssid)
 
                 self._interruptible_sleep(self.interval)
 
@@ -287,10 +297,14 @@ class WiFiTracker:
         self._cleanup()
 
     def _monitoring_tick(
-        self, measurement: dict | None, current_ssid: str | None, notified_high_usage: set[str]
+        self,
+        measurement: dict | None,
+        current_ssid: str | None,
+        notified_high_usage: set[tuple[str, str]],
     ) -> None:
         """Single iteration of the monitoring loop (shared by daemon and watch mode)."""
         self._check_connection_change(current_ssid)
+        self._apply_gateway_answers()
 
         if measurement and current_ssid:
             self._check_gateway(current_ssid, measurement)
@@ -365,19 +379,40 @@ class WiFiTracker:
             return
         self._gateway_prompted.add(key)
 
-        # Unknown gateway - ask user
-        choice = notifier.ask_gateway_trust(ssid, gateway_ip, gateway_mac or "", vendor or "")
+        # The prompt can wait up to a minute, so ask from a thread: blocking the
+        # monitoring loop would lose the traffic that passes meanwhile.
+        def ask() -> None:
+            try:
+                choice = notifier.ask_gateway_trust(
+                    ssid, gateway_ip, gateway_mac or "", vendor or ""
+                )
+            except Exception as e:
+                self.process_manager._log_error(f"Gateway prompt failed: {e}")
+                choice = "ignored"
+            self._gateway_answers.put((ssid, gateway_ip, gateway_mac, vendor, choice))
 
-        if choice.lower() == "trust":
-            self.data_manager.add_known_gateway(ssid, gateway_ip, gateway_mac, vendor)
-            self._log_info(f"User trusted gateway {gateway_ip} ({gateway_mac}) on {ssid}")
-        elif choice.lower() == "block":
-            self.data_manager.add_blocked_gateway(ssid, gateway_ip, gateway_mac, vendor)
-            self._log_info(f"User blocked gateway {gateway_ip} ({gateway_mac}) on {ssid}")
-        else:
-            self._log_info(
-                f"Unknown gateway {gateway_ip} ({gateway_mac}) [{vendor}] on {ssid} - notification sent"
-            )
+        thread = threading.Thread(target=ask, name="gateway-prompt", daemon=True)
+        self._gateway_threads.append(thread)
+        thread.start()
+
+    def _apply_gateway_answers(self) -> None:
+        """Store finished gateway prompts (SQLite must stay on the loop's thread)."""
+        self._gateway_threads = [t for t in self._gateway_threads if t.is_alive()]
+        while True:
+            try:
+                ssid, ip, mac, vendor, choice = self._gateway_answers.get_nowait()
+            except queue.Empty:
+                return
+            if choice.lower() == "trust":
+                self.data_manager.add_known_gateway(ssid, ip, mac, vendor)
+                self._log_info(f"User trusted gateway {ip} ({mac}) on {ssid}")
+            elif choice.lower() == "block":
+                self.data_manager.add_blocked_gateway(ssid, ip, mac, vendor)
+                self._log_info(f"User blocked gateway {ip} ({mac}) on {ssid}")
+            else:
+                self._log_info(
+                    f"Unknown gateway {ip} ({mac}) [{vendor}] on {ssid} - notification sent"
+                )
 
     def watch_mode(self) -> None:
         """Run in watch mode (interactive display)"""
@@ -393,7 +428,7 @@ class WiFiTracker:
         save_interval = Config.SAVE_INTERVAL
         update_count = 0
         last_app_check_time = 0.0
-        notified_high_usage: set[str] = set()
+        notified_high_usage: set[tuple[str, str]] = set()
         current_pid = self.process_manager.get_process_info()["current_pid"]
 
         context = Live(auto_refresh=False) if RICH_AVAILABLE else open(os.devnull, "w")  # noqa: SIM115
@@ -472,6 +507,7 @@ class WiFiTracker:
                     current_timestamp = time.time()
                     if current_timestamp - last_save_time >= save_interval:
                         self.data_manager.save_data()
+                        self.data_manager.refresh_limits()
                         last_save_time = current_timestamp
 
                     time.sleep(self.interval)
@@ -1158,9 +1194,9 @@ class WiFiTracker:
             print(f"✓ Killed {killed} process(es) named '{app_name}'")
         else:
             print(f"No running processes found for '{app_name}'")
-        self.data_manager.mark_app_kill(ssid, app_name, always=always)
-        label = "always" if always else "once"
-        print(f"✓ Will auto-kill '{app_name}' ({label}) when exceeding limit on {ssid}")
+        if always:
+            self.data_manager.mark_app_kill(ssid, app_name, always=True)
+            print(f"✓ Will auto-kill '{app_name}' whenever the limit is reached on {ssid}")
         return {"ok": True, "ssid": ssid, "app": app_name, "killed": killed, "auto_kill": always}
 
     @json_flag

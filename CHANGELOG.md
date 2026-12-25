@@ -14,6 +14,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   uppercase-`M`-for-months convention (so months are now written `3M`, not
   `3m`). Invalid values and zero counts are rejected with a clear error.
 
+## [0.2.1] - Unreleased
+
+After upgrading, run `wifi-tracker perapp install` again and restart the
+per-app service (`sudo systemctl restart wifi-tracker-perapp`): the collector is
+a separate system copy.
+
+### Fixed
+- Limits set, changed or removed from the CLI now reach the running daemon, and
+  the daemon's alert flags can no longer overwrite or resurrect a limit.
+- Limit alerts respect `usage-from`, matching `today` and `status`.
+- The unknown-gateway prompt no longer pauses monitoring, which lost any traffic
+  that passed while it waited.
+- Per-app tracking counts new connections from their first byte, and apps from
+  their first appearance.
+- `kill-app --always` now works: the daemon kills listed apps once the network's
+  data limit is reached. Apps marked safe are never killed. **Entries added
+  earlier become active with this release; check `wifi-tracker kill-list`.**
+- One-time `mark-safe` is used up by the alert it suppresses.
+- High-usage alerts fire again after an app drops below the threshold and later
+  exceeds it, instead of once per daemon run.
+
+### Changed
+- `kill-app` without `--always` only kills the app now. It used to promise a
+  later one-time kill that never happened; existing "once" entries stay inactive.
+
 ## [0.2.0] - 2026-08-12
 
 ### Added
