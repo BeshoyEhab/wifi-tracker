@@ -6,15 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Added
-- `--range` now accepts arbitrary durations (`Nm` minutes, `Nh` hours, `Nd`
-  days, `Nw` weeks, `NM` months), so values like `30m`, `14h`, `14d`, `2w`,
-  and `3M` work for `status`, `today`, and `graph` instead of the fixed
-  `{1h,24h,7d,30d,12m}` set. Follows the standard lowercase-`m`-for-minutes /
-  uppercase-`M`-for-months convention (so months are now written `3M`, not
-  `3m`). Invalid values and zero counts are rejected with a clear error.
-
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-26
 
 ### Added
 - `renew SSID [SIZE] [--days N] [--date WHEN]`: track a quota from the moment you
@@ -37,11 +29,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Auto-kill also applies when the quota is used up, judged only by this laptop's
   traffic and the readings you entered, never by the estimate for other devices.
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2026-12-25
 
 After upgrading, run `wifi-tracker perapp install` again and restart the
 per-app service (`sudo systemctl restart wifi-tracker-perapp`): the collector is
 a separate system copy.
+
+### Added
+- `--range` now accepts arbitrary durations (`Nm` minutes, `Nh` hours, `Nd`
+  days, `Nw` weeks, `NM` months), so values like `30m`, `14h`, `14d`, `2w`,
+  and `3M` work for `status`, `today`, and `graph` instead of the fixed
+  `{1h,24h,7d,30d,12m}` set. Follows the standard lowercase-`m`-for-minutes /
+  uppercase-`M`-for-months convention (so months are now written `3M`, not
+  `3m`). Invalid values and zero counts are rejected with a clear error.
 
 ### Fixed
 - Limits set, changed or removed from the CLI now reach the running daemon, and

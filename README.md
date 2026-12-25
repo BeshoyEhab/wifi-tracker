@@ -457,6 +457,7 @@ wifi-tracker/
 │   ├── wifi-tracker.bash
 │   ├── _wifi-tracker
 │   └── wifi-tracker.fish
+├── demo/record.sh           # records demo.gif with made-up data
 ├── docs/
 │   ├── QUOTA.md
 │   ├── TROUBLESHOOTING.md
