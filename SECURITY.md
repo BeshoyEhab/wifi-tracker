@@ -23,8 +23,9 @@ Instead, please email the maintainers directly with:
 
 WiFi Tracker includes several security features:
 
-- **MITM/Rogue Gateway Detection**: Monitors for unknown gateway MAC addresses and alerts when a new gateway is detected on your network
+- **Unknown Gateway Detection**: Alerts when a network uses a gateway IP address not seen there before. It matches by IP only, so it does not detect an attacker who reuses your router's address
 - **Gateway Trust System**: Users can explicitly trust known gateways; unknown ones trigger notifications
+- **Least Privilege**: Only the optional per-app collector runs as root. It is a separate stdlib-only script that writes a world-readable file of per-app byte counts, so other local users can see which apps use the network
 - **Network Monitoring**: Real-time monitoring of network connections and usage patterns
 
 ## Scope
@@ -34,7 +35,7 @@ Security issues include:
 - Remote code execution
 - Privilege escalation
 - Data exposure (usage data, network credentials)
-- Bypass of security features (MITM detection, gateway trust)
+- Bypass of security features (gateway detection and trust), beyond the documented IP-only matching
 - Dependency vulnerabilities
 
 ## Out of Scope

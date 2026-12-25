@@ -1514,7 +1514,7 @@ class WiFiTracker:
 
     @json_flag
     def trust_gateway(self, ssid: str, gateway_ip: str, mac: str = "") -> dict:
-        """Trust a gateway (MITM protection)."""
+        """Trust a gateway."""
         self.data_manager.add_known_gateway(ssid, gateway_ip, mac or "")
         print(f"✓ Trusted gateway {gateway_ip} on {ssid}")
         return {"ok": True, "ssid": ssid, "gateway_ip": gateway_ip, "mac": mac}
@@ -1627,7 +1627,7 @@ def main():
     quota               Show what is left and when it will run out
 
   SECURITY
-    trust-gateway       Trust a gateway (MITM protection)
+    trust-gateway       Trust a gateway
     trusted-gateways    List trusted gateways
     block-gateway       Block a gateway (suppress notifications)
     blocked-gateways    List blocked gateways
@@ -1674,9 +1674,7 @@ def main():
 
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress desktop notifications")
-    parser.add_argument(
-        "--json", "-j", action="store_true", help="Output in JSON format (for status/today)"
-    )
+    parser.add_argument("--json", "-j", action="store_true", help="Output in JSON format")
 
     # Global options
     parser.add_argument("--interface", "-i", help="Network interface to monitor")
@@ -1765,7 +1763,7 @@ def main():
     quota_p.add_argument("--history", action="store_true", help="List past cycles")
 
     # ── Security ────────────────────────────────────────────────
-    trust_gw_p = subparsers.add_parser("trust-gateway", help="Trust a gateway (MITM protection)")
+    trust_gw_p = subparsers.add_parser("trust-gateway", help="Trust a gateway")
     trust_gw_p.add_argument("ssid", help="Network SSID")
     trust_gw_p.add_argument("gateway_ip", help="Gateway IP address")
     trust_gw_p.add_argument("--mac", help="Gateway MAC address (optional)")

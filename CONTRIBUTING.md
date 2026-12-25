@@ -17,9 +17,14 @@ Thanks for your interest in contributing!
 
 ## Development Setup
 
+With [uv](https://docs.astral.sh/uv/), there is nothing to set up: the commands
+below fetch the tools they need. Otherwise:
+
 ```bash
-pip install psutil rich pytest ruff pre-commit
+pip install -e . pytest pytest-cov ruff mypy pre-commit
 ```
+
+and run the same tools without the `uvx` / `uv run --with ...` prefix.
 
 ## Pre-commit Hooks
 
@@ -41,14 +46,14 @@ Run these before pushing to avoid CI failures:
 
 ```bash
 # Linting
-uv run ruff check .
-uv run ruff format --check .
+uvx ruff check .
+uvx ruff format --check .
 
 # Type checking (optional but recommended)
-uv run mypy wifi_tracker_modules/
+uv run --with mypy mypy wifi_tracker_modules/
 
 # Tests
-uv run pytest tests/ -v
+uv run --with pytest pytest
 ```
 
 ## Making Changes
@@ -56,13 +61,31 @@ uv run pytest tests/ -v
 - Follow existing code style (no comments unless asked)
 - Run the linter before committing:
   ```bash
-  uv run ruff check .
+  uvx ruff check .
   ```
 - Run tests:
   ```bash
-  uv run pytest tests/
+  uv run --with pytest pytest
   ```
 - Make sure both pass before submitting a PR
+
+## Things to Know
+
+- **Tests must not touch real data.** Use the `data_manager` fixture, or point the
+  `XDG_*` variables at a temporary directory. Never kill real processes.
+- **The daemon and the CLI are separate processes** sharing one database. Edit
+  limits through `DataManager._edit_limits()`, which re-reads them inside the write
+  transaction; writing back an in-memory copy undoes the other process's changes.
+- **SQLite stays on the monitoring loop's thread.** Background threads hand their
+  results back through a queue.
+- **Don't block the monitoring loop.** Traffic during a stall over 5 seconds is lost.
+- **`perapp_collector.py` runs as root with the system Python**, so it may only use
+  the standard library. Users must reinstall it after a change; say so in the changelog.
+- **New commands** need an entry in `_ALL_COMMANDS`, `_COMMAND_FLAGS` and a
+  `_completer` where useful, plus the help text, README table and changelog.
+
+The README's Architecture section describes each module. Design notes for larger
+changes are in `docs/superpowers/`.
 
 ## Pull Requests
 

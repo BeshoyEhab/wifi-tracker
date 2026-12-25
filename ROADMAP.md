@@ -16,7 +16,7 @@
 - [x] README with demo GIF
 - [x] CHANGELOG, CONTRIBUTING, pre-commit hooks
 
-## v0.2.0 — Test Coverage & Polish (Current)
+## v0.2.0 — Test Coverage & Polish
 - [x] Unit tests for `cli.py` (arg parsing, subcommands)
 - [x] Unit tests for `process_manager.py` (daemon, PID)
 - [x] Unit tests for `display_manager.py` (formatting, graph)
@@ -42,10 +42,22 @@
 - [x] Fix duplicate entries in `.gitignore` (lines 1-3 and 33-35 are identical)
 - [x] Add CONTRIBUTING.md guidance on running pre-commit hooks and CI-equivalent checks locally
 
-## v0.3.0 — User-Requested Features
-Based on GitHub issues and community feedback. Possible additions:
-- [x] Export data to CSV/JSON
+## v0.2.1 — Accuracy
+- [x] Limits and `usage-from` respected by the running daemon
+- [x] No traffic lost while a prompt is open
+- [x] New connections counted in full per app
+- [x] Working auto-kill and repeatable high-usage alerts
+
+## v0.3.0 — Quota (Current)
 - [x] Renewal-based quota tracking and forecast
+- [x] Learn other devices' usage from provider readings
+- [x] Permanent daily totals
+- [x] CSV export
+
+## Later — User-Requested Features
+Based on GitHub issues and community feedback. Possible additions:
+- Detect a changed gateway MAC address
+- Split up `cli.py`
 - Multiple interface monitoring
 - macOS support (if requested)
 - Config file (`~/.config/wifi-tracker/config.toml`)
